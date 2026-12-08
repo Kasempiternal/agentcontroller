@@ -1,4 +1,4 @@
-XCODE_FRAMEWORKS = /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks
+XCODE_FRAMEWORKS = $(shell xcode-select -p)/Platforms/MacOSX.platform/Developer/Library/Frameworks
 OUTPUT = ax-scan
 
 INSTALL_DIR = $(HOME)/.agentcontroller/ios/bin

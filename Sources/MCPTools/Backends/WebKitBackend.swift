@@ -512,10 +512,22 @@ final class WebKitPage: NSObject {
     func image(rect: CGRect? = nil) async throws -> CGImage {
         touch()
         try requireUsable()
-        let configuration = WKSnapshotConfiguration()
-        configuration.rect = rect ?? CGRect(origin: .zero, size: viewport)
-        let snapshot: NSImage = try await withThrowingTaskGroup(of: NSImage.self) { group in
-            group.addTask { @MainActor [self] in try await self.web.takeSnapshot(configuration: configuration) }
+        let targetRect = rect ?? CGRect(origin: .zero, size: viewport)
+        return try await withThrowingTaskGroup(of: CGImage.self) { group in
+            group.addTask { @MainActor [self] in
+                let configuration = WKSnapshotConfiguration()
+                configuration.rect = targetRect
+                let snapshot = try await self.web.takeSnapshot(configuration: configuration)
+                if let bitmap = snapshot.representations.compactMap({ $0 as? NSBitmapImageRep }).first,
+                   let image = bitmap.cgImage {
+                    return image
+                }
+                var proposed = CGRect(origin: .zero, size: snapshot.size)
+                guard let image = snapshot.cgImage(forProposedRect: &proposed, context: nil, hints: nil) else {
+                    throw WebKitBackend.Failure(message: "The WebKit snapshot could not be converted to an image.")
+                }
+                return image
+            }
             group.addTask {
                 try await Task.sleep(nanoseconds: UInt64(WebKitBackend.scriptTimeout * 1_000_000_000))
                 throw WebKitBackend.Failure(message: "WebKit did not return a snapshot within \(Int(WebKitBackend.scriptTimeout))s.")
@@ -524,14 +536,6 @@ final class WebKitPage: NSObject {
             guard let first = try await group.next() else { throw WebKitBackend.Failure(message: "No snapshot was taken.") }
             return first
         }
-        if let bitmap = snapshot.representations.compactMap({ $0 as? NSBitmapImageRep }).first, let image = bitmap.cgImage {
-            return image
-        }
-        var proposed = CGRect(origin: .zero, size: snapshot.size)
-        guard let image = snapshot.cgImage(forProposedRect: &proposed, context: nil, hints: nil) else {
-            throw WebKitBackend.Failure(message: "The WebKit snapshot could not be converted to an image.")
-        }
-        return image
     }
 
     func requireUsable() throws {
