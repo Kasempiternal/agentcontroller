@@ -97,7 +97,8 @@ jobs:
       - name: Compile iOS ax-scan helper
         run: |
           HOMEBREW_NO_AUTO_UPDATE=1 brew tap facebook/fb
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install idb-companion
+          HOMEBREW_NO_AUTO_UPDATE=1 brew trust --formula facebook/fb/idb-companion
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install facebook/fb/idb-companion
           make -C iOS/src/idb/ax-scan
           make -C iOS/src/idb/ax-scan clean
 
