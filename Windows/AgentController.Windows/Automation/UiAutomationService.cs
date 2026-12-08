@@ -71,7 +71,7 @@ internal sealed class UiAutomationService
         return result;
     }
 
-    internal AutomationElement ResolveElement(string app, JsonObject arguments)
+    internal AutomationElement ResolveElement(string? app, JsonObject arguments)
     {
         if (arguments["elementId"]?.GetValue<string>() is { Length: > 0 } id && handles.TryGetValue(id, out var stored))
         {
@@ -81,6 +81,8 @@ internal sealed class UiAutomationService
 
         if (!HasSelector(arguments))
             throw new InvalidOperationException("Provide a fresh elementId or at least one selector.");
+        if (string.IsNullOrWhiteSpace(app))
+            throw new InvalidOperationException("Missing app or pid.");
         var appWindow = Int(arguments, "windowIndex", 0, 0, 100);
         var found = Find(app, arguments, appWindow);
         if (found.Count == 0) throw new InvalidOperationException("Element not found.");
@@ -133,24 +135,20 @@ internal sealed class UiAutomationService
         return EmptyToNull(element.Current.Name);
     }
 
-    internal JsonArray ReadAllText(string app, int windowIndex = 0, int maxElements = 500)
+    internal List<string> ReadAllText(string app, int windowIndex = 0, int maxElements = 500, string? roleFilter = null)
     {
         var root = RootFor(app, windowIndex);
-        var result = new JsonArray();
+        var result = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in Walk(root, 20, maxElements))
         {
             try
             {
                 if (item.Element.Current.IsOffscreen) continue;
+                if (!string.IsNullOrWhiteSpace(roleFilter) && !RoleMatches(RoleName(item.Element.Current.ControlType), roleFilter)) continue;
                 var text = ReadText(item.Element);
                 if (string.IsNullOrWhiteSpace(text) || !seen.Add(text)) continue;
-                result.Add(new JsonObject
-                {
-                    ["text"] = text,
-                    ["role"] = RoleName(item.Element.Current.ControlType),
-                    ["depth"] = item.Depth
-                });
+                result.Add(text);
             }
             catch (ElementNotAvailableException) { }
         }
@@ -189,11 +187,12 @@ internal sealed class UiAutomationService
         return "foreground-coordinate";
     }
 
-    internal string TypeText(AutomationElement element, string text, bool foreground)
+    internal string TypeText(AutomationElement element, string text, bool foreground, bool append = false)
     {
         if (element.TryGetCurrentPattern(ValuePattern.Pattern, out var valueObject) && valueObject is ValuePattern value && !value.Current.IsReadOnly)
         {
-            value.SetValue(text);
+            var payload = append ? (value.Current.Value ?? string.Empty) + text : text;
+            value.SetValue(payload);
             return "uia-value";
         }
         if (!foreground)
@@ -326,8 +325,20 @@ internal sealed class UiAutomationService
     private static string? EmptyToNull(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
     internal static string? String(JsonObject value, string name) => value[name]?.GetValue<string>();
     internal static bool Bool(JsonObject value, string name, bool fallback = false) => value[name]?.GetValue<bool>() ?? fallback;
+    internal static bool? NullableBool(JsonObject value, string name) => value[name] is JsonValue jv && jv.TryGetValue<bool>(out var b) ? b : null;
     internal static int Int(JsonObject value, string name, int fallback, int min, int max) => Math.Clamp(value[name]?.GetValue<int>() ?? fallback, min, max);
     internal static int? NullableInt(JsonObject value, string name) => value[name]?.GetValue<int>();
+    internal static double OptionalDouble(JsonObject value, string name, double fallback)
+    {
+        if (value[name] is JsonValue jv)
+        {
+            if (jv.TryGetValue<double>(out var d)) return d;
+            if (jv.TryGetValue<int>(out var i)) return i;
+        }
+        return fallback;
+    }
+    internal static double OptionalTimeoutSeconds(JsonObject value, double fallback = 7.0)
+        => Math.Clamp(OptionalDouble(value, "timeout", fallback), 0.0, 300.0);
 
     internal static JsonObject RectJson(System.Windows.Rect rect) => new()
     {

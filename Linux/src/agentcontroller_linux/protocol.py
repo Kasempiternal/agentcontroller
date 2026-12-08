@@ -16,7 +16,7 @@ DEFAULT_VERSION = "2025-06-18"
 
 INSTRUCTIONS = (
     "AgentController Linux drives desktop apps, web pages, and DCC tools through ONE MCP. "
-    "Do not pick Playwright vs AT-SPI vs bpy — pass a target (WM_CLASS / pid / URL) and the "
+    "Do not pick Playwright vs AT-SPI vs bpy: pass a target (WM_CLASS / pid / URL) and the "
     "server routes: CDP compact a11y refs for URLs, bpy when a Blender socket handshakes, "
     "AT-SPI otherwise. inspect_capabilities is the read-only probe. "
     "Start with list_apps or inspect_capabilities, then ONE snapshot and ONE run_steps of "

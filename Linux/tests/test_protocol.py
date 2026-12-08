@@ -30,7 +30,7 @@ class ProtocolTests(unittest.TestCase):
         result = response["result"]
         self.assertEqual(result["protocolVersion"], "2025-06-18")
         self.assertEqual(result["serverInfo"]["name"], "agentcontroller-linux")
-        self.assertEqual(result["serverInfo"]["version"], "2.5.0")
+        self.assertEqual(result["serverInfo"]["version"], "4.0.0")
         self.assertIn("tools", result["capabilities"])
 
     def test_initialize_unknown_version_falls_back(self) -> None:
@@ -51,7 +51,7 @@ class ProtocolTests(unittest.TestCase):
     def test_tools_list(self) -> None:
         response = self._call({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
         tools = response["result"]["tools"]
-        self.assertEqual(len(tools), 51)
+        self.assertEqual(len(tools), 52)
         names = [tool["name"] for tool in tools]
         self.assertEqual(names, sorted(names))
 

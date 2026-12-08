@@ -8,19 +8,19 @@ internal static class MenuTools
 {
     internal static void Register(ToolRegistry registry)
     {
-        var structureProperties = ToolSchema.AppProperties();
-        structureProperties["maxDepth"] = ToolSchema.Integer("Maximum UIA depth inspected.", 12, 1, 30);
+        var structureProperties = ToolSchema.TargetProperties();
+        structureProperties["maxDepth"] = ToolSchema.Integer("Maximum UIA depth inspected.", 3, 1, 30);
         structureProperties["maxItems"] = ToolSchema.Integer("Maximum menu entries returned.", 250, 1, 1000);
-        registry.Register("get_menu_structure", "Read accessible MenuBar and MenuItem elements without clicking them.", ToolSchema.Object(structureProperties, "app"), args =>
+        registry.Register("get_menu_structure", "Read accessible MenuBar and MenuItem elements without clicking them.", ToolSchema.Object(structureProperties), args =>
         {
             var root = Root(args);
             var items = MenuStructure(root,
-                UiAutomationService.Int(args, "maxDepth", 12, 1, 30),
+                UiAutomationService.Int(args, "maxDepth", 3, 1, 30),
                 UiAutomationService.Int(args, "maxItems", 250, 1, 1000));
             return ToolResult.Json(new JsonObject { ["count"] = items.Count, ["items"] = items });
         }, readOnly: true);
 
-        var navigateProperties = ToolSchema.AppProperties();
+        var navigateProperties = ToolSchema.TargetProperties();
         navigateProperties["menuPath"] = new JsonObject
         {
             ["type"] = "array",
@@ -28,7 +28,8 @@ internal static class MenuTools
             ["minItems"] = 1,
             ["description"] = "Accessible menu names from outermost to target item."
         };
-        registry.Register("navigate_menu", "Expand and invoke a Windows menu path through UI Automation patterns.", ToolSchema.Object(navigateProperties, "app", "menuPath"), args =>
+        navigateProperties["foreground"] = ToolSchema.Boolean("Optional foreground activation hint.", false);
+        registry.Register("navigate_menu", "Expand and invoke a Windows menu path through UI Automation patterns.", ToolSchema.Object(navigateProperties, "menuPath"), args =>
         {
             var path = args["menuPath"] as JsonArray ?? throw new InvalidOperationException("menuPath must be an array.");
             if (path.Count == 0) throw new InvalidOperationException("menuPath must not be empty.");
@@ -42,17 +43,11 @@ internal static class MenuTools
                 var item = current.FindFirst(TreeScope.Descendants, condition)
                     ?? throw new InvalidOperationException($"Menu item not found: {label}");
                 var isLast = index == path.Count - 1;
-                // A disabled leaf is a no-op dressed as a success. Not every UIA pattern
-                // refuses one — SelectionItemPattern.Select and ExpandCollapsePattern
-                // .Expand go through quietly — so the state is checked rather than left
-                // to whichever pattern the control happens to expose. Matches the macOS
-                // backend, where AXPress reports success on a greyed-out item outright.
                 if (isLast && !(bool)item.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty))
                 {
                     throw new InvalidOperationException(
-                        $"Menu item '{label}' is DISABLED — invoking it would have been a no-op, so nothing happened. " +
-                        "The app greys an item out when its precondition is unmet: no document open, nothing selected, " +
-                        "or no focused control for an edit command. Fix the precondition, then retry.");
+                        $"Menu item '{label}' is DISABLED: invoking it would have been a no-op, so nothing happened. " +
+                        "Fix the precondition (open document, selection, or focused control), then retry.");
                 }
                 if (!isLast)
                 {
@@ -85,7 +80,7 @@ internal static class MenuTools
     private static AutomationElement Root(JsonObject args)
     {
         var automation = new UiAutomationService();
-        return automation.RootFor(AppTools.Required(args, "app"), UiAutomationService.Int(args, "windowIndex", 0, 0, 100));
+        return automation.RootFor(AppTools.ResolveApp(args), UiAutomationService.Int(args, "windowIndex", 0, 0, 100));
     }
 
     private static JsonArray MenuStructure(AutomationElement root, int maxDepth, int maxItems)

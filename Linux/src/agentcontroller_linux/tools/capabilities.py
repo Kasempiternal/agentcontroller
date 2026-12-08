@@ -7,17 +7,13 @@ from ..routing import identity_from_args, probe
 from ..schema import ToolSchema
 
 INSPECT_DESCRIPTION = (
-    "Probe a target (bundle ID, PID, URL, or iOS simulator UDID) and return the best backend this MCP will use. "
-    "Handshakes native sockets (Blender Lab/community, Chrome CDP, idb). Does not ask except to report "
-    "multi-instance, missing add-on, or code-exec consent. Do not pick Playwright vs AX vs bpy vs idb — call this, "
-    "or just snapshot/click, and the server routes."
+    "Probe a target (bundle ID, app name, PID, URL, browser, or simulator UDID) and return the backend "
+    "AgentController will select."
 )
 
 RUN_APP_CODE_DESCRIPTION = (
-    "Run a script on the auto-selected backend: Python in Blender (bpy) when the socket handshakes, "
-    "JavaScript in a CDP page, otherwise an error pointing at AX run_steps. One script is the batch — "
-    "do not issue one MCP call per primitive. First use per backend requires consent:true (RCE inside the app). "
-    "Returns {backend, result}."
+    "Execute JavaScript (CDP) or Python (Blender bpy) in the target backend. Requires consent:true once "
+    "per origin/backend. Returns {backend, result}."
 )
 
 
@@ -25,25 +21,29 @@ def register(registry: Any) -> None:
     inspect_properties = {
         "target": ToolSchema.string("Bundle ID, app name, PID, URL, or iOS simulator UDID"),
         "app": ToolSchema.string("Alias of target"),
-        "url": ToolSchema.string("Page URL (forces the CDP backend)"),
+        "pid": ToolSchema.integer("Numeric process ID alias for app"),
+        "url": ToolSchema.string("Page URL (routes to CDP backend)"),
+        "browser": ToolSchema.string("Browser target name or bundle ID"),
+        "headless": ToolSchema.boolean("Probe isolated headless Chromium for URL targets", False),
         "udid": ToolSchema.string("iOS simulator UDID or 'booted'"),
     }
-    registry.register("inspect_capabilities",
+    registry.register(
+        "inspect_capabilities",
         INSPECT_DESCRIPTION,
         ToolSchema.object(inspect_properties),
         _inspect,
         read_only=True,
     )
 
-    run_properties = {
-        "app": ToolSchema.string("Bundle ID, app name, PID, URL, or simulator UDID"),
-        "target": ToolSchema.string("Alias of app"),
-        "url": ToolSchema.string("Page URL for CDP JavaScript"),
-        "code": ToolSchema.string("Python (Blender) or JavaScript (CDP) to execute"),
-        "language": ToolSchema.string("Optional hint: python or javascript."),
-        "consent": ToolSchema.boolean("Required the first time per backend; persists after that."),
-    }
-    registry.register("run_app_code",
+    run_properties = ToolSchema.target_properties()
+    run_properties.update(ToolSchema.web_properties())
+    run_properties["target"] = ToolSchema.string("Alias of app")
+    run_properties["code"] = ToolSchema.string("Python (Blender) or JavaScript (CDP) to execute")
+    run_properties["consent"] = ToolSchema.boolean("Required once per origin/backend; persists after approval.", False)
+    run_properties["maxOutputBytes"] = ToolSchema.integer("Maximum serialized output bytes before truncation.", 32768, 256)
+    run_properties["outputPath"] = ToolSchema.string("Optional path to write full result JSON to disk.")
+    registry.register(
+        "run_app_code",
         RUN_APP_CODE_DESCRIPTION,
         ToolSchema.object(run_properties, "code"),
         _run_app_code,
@@ -66,5 +66,5 @@ def _run_app_code(args: dict[str, Any]) -> dict[str, Any]:
     capability = probe(identity)
     return ToolResult.error(
         f"No in-process backend for '{identity.raw}' (probe backend={capability.backend}). "
-        "Use snapshot → elementId → run_steps for native UI."
+        "Use snapshot -> elementId -> run_steps for native UI."
     )

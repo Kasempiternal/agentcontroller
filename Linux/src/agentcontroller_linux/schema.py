@@ -1,4 +1,4 @@
-"""JSON Schema helpers for MCP tool inputSchema. Mirrors Windows ToolSchema.cs."""
+"""JSON Schema helpers for MCP tool inputSchema matching contracts/desktop-tools.json."""
 
 from __future__ import annotations
 
@@ -12,18 +12,24 @@ class ToolSchema:
 
     @staticmethod
     def object(properties: dict[str, Any], *required: str) -> dict[str, Any]:
-        schema: dict[str, Any] = {
+        return {
             "type": "object",
             "properties": dict(properties),
-            "additionalProperties": False,
+            "required": list(required),
         }
-        if required:
-            schema["required"] = list(required)
-        return schema
 
     @staticmethod
-    def string(description: str) -> dict[str, Any]:
-        return {"type": "string", "description": description}
+    def string(
+        description: str,
+        default: str | None = None,
+        enum: list[str] | None = None,
+    ) -> dict[str, Any]:
+        value: dict[str, Any] = {"type": "string", "description": description}
+        if enum is not None:
+            value["enum"] = list(enum)
+        if default is not None:
+            value["default"] = default
+        return value
 
     @staticmethod
     def boolean(description: str, default: bool | None = None) -> dict[str, Any]:
@@ -49,45 +55,118 @@ class ToolSchema:
         return value
 
     @staticmethod
-    def number(description: str) -> dict[str, Any]:
-        return {"type": "number", "description": description}
+    def number(description: str, default: float | int | None = None) -> dict[str, Any]:
+        value: dict[str, Any] = {"type": "number", "description": description}
+        if default is not None:
+            value["default"] = default
+        return value
 
     @staticmethod
-    def app_properties() -> dict[str, Any]:
+    def array(description: str, item_type: str = "string") -> dict[str, Any]:
         return {
-            "app": ToolSchema.string(
-                "PID, process name, WM_CLASS, window title, or desktop application id."
-            ),
-            "windowIndex": ToolSchema.integer("Zero-based top-level window index.", 0, 0, 100),
+            "type": "array",
+            "items": {"type": item_type},
+            "description": description,
         }
 
     @staticmethod
-    def selector_properties() -> dict[str, Any]:
-        properties = ToolSchema.app_properties()
-        properties["elementId"] = ToolSchema.string(
-            "Stable element handle returned by snapshot or find_elements."
-        )
+    def target_properties() -> dict[str, Any]:
+        return {
+            "app": ToolSchema.string(
+                "Target bundle ID, app name, PID string, URL, or simulator UDID"
+            ),
+            "pid": ToolSchema.integer("Numeric process ID alias for app"),
+        }
+
+    @staticmethod
+    def app_properties() -> dict[str, Any]:
+        props = ToolSchema.target_properties()
+        props["windowIndex"] = ToolSchema.integer("Zero-based top-level window index.", 0, 0, 100)
+        return props
+
+    @staticmethod
+    def web_properties() -> dict[str, Any]:
+        return {
+            "url": ToolSchema.string("Web page URL (routes to browser/CDP/WebKit)"),
+            "browser": ToolSchema.string(
+                "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+            ),
+            "headless": ToolSchema.boolean(
+                "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+                False,
+            ),
+            "profile": ToolSchema.string("WebKit only: persistent cookie/storage profile name", "default"),
+            "page": ToolSchema.string("WebKit only: named page within the profile", "main"),
+            "width": ToolSchema.number("WebKit only: viewport width in CSS pixels (1-8000)"),
+            "height": ToolSchema.number("WebKit only: viewport height in CSS pixels (1-8000)"),
+            "deviceScaleFactor": ToolSchema.number("WebKit only: device pixel ratio (0.5-5)", 2),
+            "colorScheme": ToolSchema.string(
+                "WebKit only: prefers-color-scheme", "light", ["light", "dark", "system"]
+            ),
+            "allowFile": ToolSchema.boolean(
+                "WebKit only: allow loading file: or data: URLs for this call", False
+            ),
+            "settleMs": ToolSchema.number("WebKit only: extra milliseconds to wait after load", 300),
+            "reload": ToolSchema.boolean(
+                "WebKit only: force reload even when already on the URL", False
+            ),
+        }
+
+    @staticmethod
+    def selector_properties(
+        *,
+        include_element_id: bool = True,
+        include_web: bool = False,
+        scope_default: str = "app",
+    ) -> dict[str, Any]:
+        properties = ToolSchema.target_properties()
+        if include_element_id:
+            properties["elementId"] = ToolSchema.string(
+                "Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted"
+            )
         properties["role"] = ToolSchema.string(
-            "AT-SPI role or a compatible AX role such as AXButton, AXTextField, AXStaticText."
+            "Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')"
         )
-        properties["title"] = ToolSchema.string("Exact accessible name/title.")
-        properties["titleContains"] = ToolSchema.string(
-            "Case-insensitive substring of accessible name/title."
-        )
-        properties["identifier"] = ToolSchema.string(
-            "Exact accessible id, object id attribute, or toolkit widget name."
-        )
-        properties["value"] = ToolSchema.string("Exact accessible value converted to text.")
-        properties["description"] = ToolSchema.string("Exact accessible description.")
+        properties["title"] = ToolSchema.string("Exact title match")
+        properties["titleContains"] = ToolSchema.string("Case-insensitive substring match on title")
+        properties["identifier"] = ToolSchema.string("Accessibility identifier or DOM id/data-testid")
+        properties["value"] = ToolSchema.string("Element value match")
+        properties["description"] = ToolSchema.string("Exact description/aria-label match")
         properties["descriptionContains"] = ToolSchema.string(
-            "Case-insensitive description substring."
+            "Case-insensitive substring match on description"
         )
         properties["labelContains"] = ToolSchema.string(
-            "Case-insensitive substring across name, description, identifier, and value."
+            "Case-insensitive substring match across title, description, help, and value"
         )
         properties["index"] = ToolSchema.integer(
-            "Zero-based index among selector matches.", None, 0, 5000
+            "0-based index when multiple elements match (default 0)"
         )
-        properties["maxDepth"] = ToolSchema.integer("Maximum AT-SPI tree depth.", 12, 0, 30)
-        properties["maxResults"] = ToolSchema.integer("Maximum matches.", 20, 1, 500)
+        properties["scope"] = ToolSchema.string(
+            f"Search scope: 'window' (focused window) or 'app' (all windows). Default '{scope_default}'",
+            scope_default,
+            ["window", "app"],
+        )
+        properties["includeMenus"] = ToolSchema.boolean(
+            "Include menu bar items in app-scoped AX searches", False
+        )
+        if include_web:
+            properties.update(ToolSchema.web_properties())
         return properties
+
+    @staticmethod
+    def capture_properties(*, include_full_page: bool = False) -> dict[str, Any]:
+        props: dict[str, Any] = {
+            "format": ToolSchema.string("Image format: 'jpeg' (default) or 'png'", "jpeg", ["jpeg", "png"]),
+            "maxLongestSide": ToolSchema.integer(
+                "Maximum pixel dimension on the longest edge (default 1280)", 1280, 1
+            ),
+            "quality": ToolSchema.number("JPEG quality 0.1-1.0 (default 0.75)", 0.75),
+            "outputPath": ToolSchema.string(
+                "Optional file path to save the screenshot directly on disk instead of returning inline base64"
+            ),
+        }
+        if include_full_page:
+            props["fullPage"] = ToolSchema.boolean(
+                "Capture the full scrollable document on WebKit and CDP targets", False
+            )
+        return props

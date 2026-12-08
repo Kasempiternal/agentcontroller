@@ -8,14 +8,13 @@ from .result import ToolResult
 
 Handler = Callable[[dict[str, Any]], dict[str, Any]]
 
-# Copied from Sources/MCPTools/ToolRegistry.swift — keep identical.
+# Matches contracts/desktop-tools.json annotations.readOnlyTools.
 READ_ONLY_TOOLS = frozenset(
     {
         "assert_not_visible",
         "assert_value",
         "assert_visible",
         "check_permissions",
-        "describe_screen",
         "find_elements",
         "get_clipboard",
         "get_element_attributes",
@@ -27,6 +26,7 @@ READ_ONLY_TOOLS = frozenset(
         "inspect_capabilities",
         "list_apps",
         "list_flows",
+        "list_tabs",
         "list_windows",
         "read_all_text",
         "read_text",

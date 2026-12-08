@@ -1,4 +1,4 @@
-"""Identity classification and blender framing — no desktop session required."""
+"""Identity classification, per-backend capability guards, and blender framing."""
 
 from __future__ import annotations
 
@@ -7,10 +7,11 @@ import os
 import tempfile
 import unittest
 
+from agentcontroller_linux.args import resolve_app
 from agentcontroller_linux.backends import blender as blender_backend
 from agentcontroller_linux.backends.cdp import compact_elements, flatten_ax
 from agentcontroller_linux.registry import ToolRegistry
-from agentcontroller_linux.routing import classify, parse_identity, probe
+from agentcontroller_linux.routing import CapabilityRecord, classify, identity_from_args, parse_identity, probe
 from agentcontroller_linux.tools.flows import _compact_step_result
 
 
@@ -25,12 +26,33 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(parse_identity("12345").kind, "processID")
         self.assertEqual(parse_identity("com.apple.TextEdit").kind, "application")
 
+    def test_pid_alias_in_args(self) -> None:
+        ident = identity_from_args({"pid": 4321})
+        self.assertIsNotNone(ident)
+        assert ident is not None
+        self.assertEqual(ident.kind, "processID")
+        self.assertEqual(ident.pid, 4321)
+        self.assertEqual(resolve_app({"pid": 4321}), "4321")
+
     def test_classify(self) -> None:
         self.assertEqual(classify(parse_identity("https://x.test")).backend, "cdp")
         self.assertEqual(classify(parse_identity("org.blenderfoundation.blender")).backend, "bpy-lab")
         self.assertEqual(classify(parse_identity("chrome")).backend, "cdp")
         self.assertEqual(classify(parse_identity("firefox")).backend, "ax")
         self.assertEqual(classify(parse_identity("gedit")).backend, "ax")
+
+    def test_handles_checks_per_backend_supported_tools(self) -> None:
+        cdp_record = CapabilityRecord("https://x.test", "cdp", "test")
+        self.assertTrue(cdp_record.handles("snapshot"))
+        self.assertTrue(cdp_record.handles("run_app_code"))
+        self.assertFalse(cdp_record.handles("assert_visible"))
+        self.assertFalse(cdp_record.handles("scroll"))
+        self.assertIn("Supported:", cdp_record.unsupported_message("assert_visible"))
+
+        bpy_record = CapabilityRecord("Blender", "bpy-lab", "test")
+        self.assertTrue(bpy_record.handles("snapshot"))
+        self.assertTrue(bpy_record.handles("run_app_code"))
+        self.assertFalse(bpy_record.handles("screenshot_window"))
 
 
 class BlenderFramingTests(unittest.TestCase):

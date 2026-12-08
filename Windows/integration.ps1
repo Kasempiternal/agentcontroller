@@ -16,7 +16,7 @@ try {
         '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"snapshot","arguments":{"app":"AgentController.Windows.TestApp","maxElements":50}}}',
         '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"type_text","arguments":{"app":"AgentController.Windows.TestApp","role":"Edit","text":"Windows UIA works"}}}',
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"click","arguments":{"app":"AgentController.Windows.TestApp","title":"Apply"}}}',
-        '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"assert_visible","arguments":{"app":"AgentController.Windows.TestApp","labelContains":"Windows UIA works","timeoutMs":3000}}}',
+        '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"assert_visible","arguments":{"app":"AgentController.Windows.TestApp","labelContains":"Windows UIA works","timeout":3}}}',
         '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"screenshot_window","arguments":{"app":"AgentController.Windows.TestApp"}}}'
     )
     $requests = $requests | ForEach-Object { $_.Replace('AgentController.Windows.TestApp', $fixtureProcess.Id.ToString()) }
@@ -56,7 +56,7 @@ try {
             jsonrpc = '2.0'; id = 2; method = 'tools/call'
             params = [ordered]@{
                 name = 'assert_visible'
-                arguments = [ordered]@{ app = $app; labelContains = $ExpectedStatus; timeoutMs = 3000 }
+                arguments = [ordered]@{ app = $app; labelContains = $ExpectedStatus; timeout = 3 }
             }
         }
         $lines = @($actionRequest, $assertRequest) | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 10 }
@@ -80,9 +80,8 @@ try {
     Invoke-RawCheck 'right_click' @{ app = $app; identifier = 'GestureTarget'; foreground = $true } 'Right click' 'foreground-right-click'
     Invoke-RawCheck 'send_shortcut' @{ app = $app; key = 'k'; modifiers = @('ctrl'); foreground = $true } 'Shortcut' 'foreground-keyboard'
     Invoke-RawCheck 'swipe' @{ app = $app; startX = $startX; startY = $startY; endX = $endX; endY = $endY; duration = 0.2; foreground = $true } 'Dragged' 'foreground-swipe'
-    Invoke-RawCheck 'drag_drop' @{ app = $app; fromX = $endX; fromY = $endY; toX = $startX; toY = $startY; duration = 0.2; foreground = $true } 'Dragged' 'foreground-drag-drop'
 
-    Write-Host 'Windows integration passed: 51-tool registry, background UIA actions, all five foreground raw-input tools, assertions, and screenshot.'
+    Write-Host 'Windows integration passed: 52-tool v4 registry, background UIA actions, foreground raw-input tools, assertions, and screenshot.'
 }
 finally {
     if (-not $fixtureProcess.HasExited) { $fixtureProcess.CloseMainWindow() | Out-Null }

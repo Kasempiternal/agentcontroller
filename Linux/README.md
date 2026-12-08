@@ -20,12 +20,13 @@ The Linux server supports the core end-to-end loop:
 - screen, window, and visible element screenshots
 - clipboard access and MCP behavior annotations
 
-The server also advertises explicit error stubs for video recording and generic
-app-state reset so agents get a truthful capability result instead of silently
-doing the wrong thing.
+The server also advertises explicit error stubs for video recording, generic
+app-state reset, and macOS browser tab management (`list_tabs`, `close_tab`) so
+agents get a truthful capability result instead of silently doing the wrong thing.
 
-The current registry contains all 52 AgentController-compatible tools: 49 native
-implementations and three explicit unsupported responses.
+The current registry contains all 52 AgentController v4 tools: 47 native
+implementations and five explicit unsupported responses (`reset_app_state`,
+`start_recording`, `stop_recording`, `list_tabs`, and `close_tab`).
 
 ## Capture backends
 
@@ -36,9 +37,9 @@ Which helper takes the screenshot depends on the display server:
 | X11 (`DISPLAY`) | ImageMagick `import` | `import -window root` for the desktop, `import -window 0xWID` for a window |
 | Wayland (`WAYLAND_DISPLAY`) | `grim` | Full output or a region (`grim -g "x,y wxh"`). There is no honest window-id capture |
 
-JPEG is the default when ImageMagick `convert` (or `magick`) is on PATH, quality 0.7,
-longest side capped around 1400 pixels. Otherwise the PNG from `import`/`grim` is
-returned as-is.
+JPEG is the default when ImageMagick `convert` (or `magick`) is on PATH, quality 0.75,
+longest side capped at 1280 pixels. Pass `outputPath` to write the image directly to disk
+without inline base64. Otherwise the PNG from `import`/`grim` is returned as-is.
 
 ## Build
 
@@ -125,8 +126,9 @@ Linux cannot reproduce every macOS background-input guarantee:
   fallback unless the caller explicitly passes `foreground: true`.
 - Foreground input can briefly change focus. The implementation restores the
   previous focused window and pointer position afterward.
-- Identify apps by PID, process name, `WM_CLASS`, window title, or desktop id.
-  `launch_app` takes `path`; `bundleId` is accepted as an alias.
+- Identify apps by `app` (PID string, process name, `WM_CLASS`, window title, or desktop id)
+  or numeric `pid`. `launch_app` takes `path`; `bundleId` is accepted as an alias.
+- Timeouts use `timeout` in seconds everywhere (v4 contract).
 - Saved flows live under `$XDG_DATA_HOME/agentcontroller/flows` (default
   `~/.local/share/agentcontroller/flows`).
 - `check_permissions` reports `atspiAvailable`, `displayServer` (`x11` /

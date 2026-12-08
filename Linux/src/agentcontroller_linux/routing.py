@@ -8,10 +8,34 @@ from urllib.parse import urlparse
 
 from .result import ToolResult
 
+CDP_SUPPORTED_TOOLS = frozenset(
+    {
+        "snapshot",
+        "open_url",
+        "run_app_code",
+        "screenshot_window",
+        "screenshot_element",
+        "screenshot_screen",
+        "read_all_text",
+    }
+)
+
+BLENDER_SUPPORTED_TOOLS = frozenset(
+    {
+        "snapshot",
+        "run_app_code",
+    }
+)
+
+BACKEND_SUPPORTED_TOOLS: dict[str, frozenset[str]] = {
+    "cdp": CDP_SUPPORTED_TOOLS,
+    "bpy-lab": BLENDER_SUPPORTED_TOOLS,
+    "bpy-ws": BLENDER_SUPPORTED_TOOLS,
+}
+
 ROUTABLE_TOOLS = frozenset(
     {
         "snapshot",
-        "describe_screen",
         "click",
         "double_click",
         "right_click",
@@ -28,10 +52,10 @@ ROUTABLE_TOOLS = frozenset(
         "get_focused_element",
         "screenshot_window",
         "screenshot_element",
+        "screenshot_screen",
         "scroll",
         "scroll_until_visible",
         "swipe",
-        "drag_drop",
         "send_shortcut",
         "open_url",
         "run_app_code",
@@ -107,6 +131,9 @@ def identity_from_args(args: dict[str, Any]) -> TargetIdentity | None:
         value = args.get(key)
         if isinstance(value, str) and value:
             return parse_identity(value)
+    pid_val = args.get("pid")
+    if not isinstance(pid_val, bool) and isinstance(pid_val, int) and pid_val > 0:
+        return TargetIdentity(raw=str(pid_val), kind="processID", pid=pid_val)
     return None
 
 
@@ -156,10 +183,20 @@ class CapabilityRecord:
     candidates: list[dict[str, Any]] = field(default_factory=list)
     extras: dict[str, Any] = field(default_factory=dict)
 
+    def supported_tools(self) -> frozenset[str]:
+        return BACKEND_SUPPORTED_TOOLS.get(self.backend, frozenset())
+
     def handles(self, tool: str) -> bool:
         if self.backend in {"ax", "hid"}:
             return False
-        return tool in ROUTABLE_TOOLS
+        return tool in self.supported_tools()
+
+    def unsupported_message(self, tool: str) -> str:
+        supported = ", ".join(sorted(self.supported_tools()))
+        return (
+            f"{tool} is not supported on {self.backend} targets on Linux. "
+            f"Supported: {supported}."
+        )
 
     def as_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -190,27 +227,27 @@ def classify(identity: TargetIdentity) -> CapabilityRecord:
         return CapabilityRecord(
             identity.raw,
             "cdp",
-            "URL identity — CDP compact a11y refs; headless unless a user Chrome debug port is open.",
+            "URL identity: CDP compact a11y refs; headless unless a user Chrome debug port is open.",
             headless=True,
         )
     if identity.kind == "iosSimulator":
         return CapabilityRecord(
             identity.raw,
             "ios-sim",
-            "iOS simulator UDID — idb/WDA. On Linux this MCP reports missing-addon; drive sims from the macOS server.",
+            "iOS simulator UDID: idb/WDA. On Linux this MCP reports missing-addon; drive sims from the macOS server.",
             extras={"udid": identity.udid or identity.raw},
         )
     if is_blender(identity):
         return CapabilityRecord(
             identity.raw,
             "bpy-lab",
-            "Blender identity — in-process bpy if a socket handshakes, AT-SPI/UIA for chrome otherwise.",
+            "Blender identity: in-process bpy if a socket handshakes, AT-SPI/UIA for chrome otherwise.",
         )
     if is_chromium(identity):
         return CapabilityRecord(
             identity.raw,
             "cdp",
-            "Chromium-family browser — CDP for page content when a debug port is reachable.",
+            "Chromium-family browser: CDP for page content when a debug port is reachable.",
         )
     if is_browser(identity):
         return CapabilityRecord(
@@ -221,7 +258,7 @@ def classify(identity: TargetIdentity) -> CapabilityRecord:
     return CapabilityRecord(
         identity.raw,
         "ax",
-        "Native app — accessibility backend; HID/focus only as escape hatch.",
+        "Native app: accessibility backend; HID/focus only as escape hatch.",
     )
 
 
@@ -267,7 +304,7 @@ def _probe_cdp(identity: TargetIdentity, record: CapabilityRecord) -> Capability
         record.extras["available"] = True
         return record
     record.backend = "ax"
-    record.reason = "Chromium without a DevTools port — native accessibility for browser chrome."
+    record.reason = "Chromium without a DevTools port: native accessibility for browser chrome."
     return record
 
 

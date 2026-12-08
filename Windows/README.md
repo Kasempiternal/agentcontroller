@@ -18,12 +18,13 @@ The Windows server supports the core end-to-end loop:
 - screen, window, and visible element screenshots
 - clipboard access and MCP behavior annotations
 
-The server also advertises explicit error stubs for video recording and generic
-app-state reset so agents get a truthful capability result instead of silently
-doing the wrong thing.
+The server also advertises explicit error stubs for video recording, generic
+app-state reset, and macOS browser tab management (`list_tabs`, `close_tab`) so
+agents get a truthful capability result instead of silently doing the wrong thing.
 
-The current registry contains all 52 AgentController-compatible tools: 49 native
-implementations and three explicit unsupported responses.
+The current registry contains all 52 AgentController v4 tools: 47 native
+implementations and five explicit unsupported responses (`reset_app_state`,
+`start_recording`, `stop_recording`, `list_tabs`, and `close_tab`).
 
 ## Build
 
@@ -49,7 +50,7 @@ Protocol-only smoke and interactive UI Automation integration checks:
 ```
 
 The integration check launches only the disposable `AgentController.Windows.TestApp`
-fixture and verifies snapshot, background typing/clicking, all five raw-input
+fixture and verifies snapshot, background typing/clicking, all four foreground raw-input
 tools, explicit foreground authorization, assertions, and a window screenshot
 before closing the fixture.
 

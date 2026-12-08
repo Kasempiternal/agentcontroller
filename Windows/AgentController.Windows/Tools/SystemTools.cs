@@ -17,7 +17,8 @@ internal static class SystemTools
                 ["limitations"] = new JsonArray(
                     "Windows UIPI blocks input and some automation across integrity levels.",
                     "The interactive desktop must be unlocked.",
-                    "Raw input is foreground-only; UIA control patterns remain background-safe.")
+                    "Raw input is foreground-only; UIA control patterns remain background-safe.",
+                    "reset_app_state, start_recording, stop_recording, list_tabs, and close_tab return explicit unsupported errors.")
             }), readOnly: true);
 
         registry.Register("get_clipboard", "Read Unicode text from the system-wide Windows clipboard.", ToolSchema.Empty(), _ =>

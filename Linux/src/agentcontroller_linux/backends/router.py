@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 from ..result import ToolResult
@@ -56,6 +58,8 @@ def try_route(name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
     if identity.kind == "iosSimulator":
         return ToolResult.error(capability.ask_detail or capability.reason)
     if not capability.handles(name):
+        if identity.kind == "url" and capability.backend == "cdp":
+            return ToolResult.error(capability.unsupported_message(name))
         return None
     try:
         return _perform(name, arguments, identity, capability)
@@ -82,8 +86,12 @@ def _perform_handle(name: str, arguments: dict[str, Any], handle: dict[str, Any]
                 return ToolResult.error("Missing text.")
             cdp.type_text(client, int(handle["backendNodeId"]), text)
             return ToolResult.json({"success": True, "method": "cdp-type"})
-        if name in {"read_text", "read_all_text"}:
+        if name == "read_text":
             return ToolResult.json({"text": handle.get("label") or "", "backend": "cdp"})
+        if name == "read_all_text":
+            label = str(handle.get("label") or "")
+            items = [label] if label else []
+            return ToolResult.json({"text": label, "items": items, "count": len(items), "backend": "cdp"})
     if kind == "blender":
         from ..backends import blender as blender_backend
 
@@ -93,10 +101,10 @@ def _perform_handle(name: str, arguments: dict[str, Any], handle: dict[str, Any]
         denied = require_consent(arguments, "bpy", "Python inside Blender")
         if denied:
             return denied
-        name_esc = str(handle.get("name") or "").replace("\\", "\\\\").replace("'", "\\'")
+        name_literal = json.dumps(str(handle.get("name") or ""))
         code = (
             "import bpy\n"
-            f"obj=bpy.data.objects.get('{name_esc}')\n"
+            f"obj=bpy.data.objects.get({name_literal})\n"
             "result={'selected': False}\n"
             "if obj:\n"
             "    bpy.context.view_layer.objects.active=obj\n"
@@ -120,7 +128,7 @@ def _perform_cdp(name: str, arguments: dict[str, Any], identity: Any) -> dict[st
     from ..backends import cdp
 
     url = identity.url or identity.raw
-    if name in {"snapshot", "describe_screen"}:
+    if name == "snapshot":
         interactive = str(arguments.get("mode") or "interactive").lower() != "all"
         refs = cdp.snapshot(url, interactive)
         ids = store_refs(refs)
@@ -128,6 +136,11 @@ def _perform_cdp(name: str, arguments: dict[str, Any], identity: Any) -> dict[st
         return ToolResult.json(
             {"backend": "cdp", "mode": "interactive" if interactive else "all", "count": len(elements), "elements": elements}
         )
+    if name == "read_all_text":
+        raw = cdp.evaluate(url, "document.body ? document.body.innerText : ''")
+        text = str(raw) if raw is not None else ""
+        items = [line for line in text.splitlines() if line.strip()]
+        return ToolResult.json({"text": text, "items": items, "count": len(items), "backend": "cdp"})
     if name == "run_app_code":
         code = arguments.get("code")
         if not isinstance(code, str):
@@ -139,11 +152,17 @@ def _perform_cdp(name: str, arguments: dict[str, Any], identity: Any) -> dict[st
         return ToolResult.json({"backend": "cdp", "result": result})
     if name in {"screenshot_window", "screenshot_element", "screenshot_screen"}:
         data = cdp.screenshot_jpeg(url)
+        output_path = arguments.get("outputPath")
+        if isinstance(output_path, str) and output_path.strip():
+            dest = Path(output_path).expanduser()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            return ToolResult.json({"path": str(dest), "bytes": len(data), "format": "jpeg", "backend": "cdp"})
         return ToolResult.image(data, "image/jpeg")
     if name == "open_url":
         cdp.ensure_session(url, headless=True)
         return ToolResult.json({"backend": "cdp", "url": url})
-    raise RuntimeError(f"CDP routing for {name} is not implemented")
+    return ToolResult.error(f"CDP routing for {name} is not implemented on Linux.")
 
 
 def _perform_blender(name: str, arguments: dict[str, Any], capability: CapabilityRecord) -> dict[str, Any]:
@@ -153,7 +172,7 @@ def _perform_blender(name: str, arguments: dict[str, Any], capability: Capabilit
     if len(endpoints) != 1:
         return ToolResult.error(capability.ask_detail or "Blender socket unavailable")
     endpoint = endpoints[0]
-    if name in {"snapshot", "describe_screen"}:
+    if name == "snapshot":
         objects = blender_backend.scene_objects(endpoint)
         refs = [{"kind": "blender", "name": item["name"], "role": item.get("type") or "OBJECT"} for item in objects]
         ids = store_refs(refs)
@@ -171,4 +190,4 @@ def _perform_blender(name: str, arguments: dict[str, Any], capability: Capabilit
             return denied
         result = blender_backend.execute(endpoint, code)
         return ToolResult.json({"backend": endpoint.kind, "result": result})
-    raise RuntimeError(f"Blender routing for {name} is not implemented")
+    return ToolResult.error(f"Blender routing for {name} is not implemented on Linux.")

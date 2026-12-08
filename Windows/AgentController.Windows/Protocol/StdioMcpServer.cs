@@ -78,11 +78,11 @@ internal sealed class StdioMcpServer(ToolRegistry registry)
             ["serverInfo"] = new JsonObject
             {
                 ["name"] = "agentcontroller-windows",
-                ["version"] = "2.4.2"
+                ["version"] = "4.0.0"
             },
             ["instructions"] =
                 "AgentController Windows drives desktop apps, web pages, and DCC tools through ONE MCP. " +
-                "Do not pick Playwright vs UIA vs bpy — pass a target (process / URL) and the server routes: " +
+                "Do not pick Playwright vs UIA vs bpy: pass a target (process / pid / URL) and the server routes: " +
                 "CDP compact a11y refs for URLs, bpy when a Blender socket handshakes, UI Automation otherwise. " +
                 "inspect_capabilities is the read-only probe. Start with list_apps or inspect_capabilities, " +
                 "then ONE snapshot and ONE run_steps of {tool, args} against element ids. Nested screenshots " +

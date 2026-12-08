@@ -6,7 +6,7 @@ import time
 from collections import deque
 from typing import Any, Iterator
 
-from .args import as_int, as_string, optional_int
+from .args import as_int, as_string, optional_int, optional_number, optional_timeout
 from .display import display_server
 from .result import ToolError
 from .roles import ax_alias, roles_match
@@ -197,7 +197,7 @@ class AtspiService:
             result.append(self.describe(element, handle))
         return result
 
-    def resolve_element(self, app: str, arguments: dict[str, Any]) -> Any:
+    def resolve_element(self, app: str | None, arguments: dict[str, Any]) -> Any:
         element_id = as_string(arguments, "elementId")
         if element_id:
             stored = self._handles.get(element_id)
@@ -206,6 +206,10 @@ class AtspiService:
             self._handles.pop(element_id, None)
         if not has_selector(arguments) and not element_id:
             raise ToolError("Provide a fresh elementId or at least one selector.")
+        if not app:
+            if element_id:
+                raise ToolError(f"Stale or unknown elementId '{element_id}'. Re-run snapshot for fresh ids.")
+            raise ToolError("Missing app or pid.")
         window_index = as_int(arguments, "windowIndex", 0, 0, 100)
         found = self.find(app, arguments, window_index)
         if not found:
@@ -268,19 +272,27 @@ class AtspiService:
         name = _safe_name(element)
         return name or None
 
-    def read_all_text(self, app: str, window_index: int, max_elements: int) -> list[dict[str, Any]]:
+    def read_all_text(
+        self,
+        app: str,
+        window_index: int,
+        max_elements: int,
+        role_filter: str | None = None,
+    ) -> list[str]:
         root = self.root_for(app, window_index)
-        items: list[dict[str, Any]] = []
+        items: list[str] = []
         seen: set[str] = set()
-        for element, depth in self._walk(root, 20, max_elements):
+        for element, _depth in self._walk(root, 20, max_elements):
             states = self._states(element)
             if "SHOWING" not in states and "VISIBLE" not in states:
+                continue
+            if role_filter and not roles_match(_safe_role_name(element), role_filter):
                 continue
             text = self.read_text(element)
             if not text or text in seen:
                 continue
             seen.add(text)
-            items.append({"text": text, "role": ax_alias(_safe_role_name(element)), "depth": depth})
+            items.append(text)
         return items
 
     def invoke(self, element: Any, foreground: bool) -> str:
@@ -300,13 +312,14 @@ class AtspiService:
         click_at(self._pid(element), frame["x"] + frame["width"] // 2, frame["y"] + frame["height"] // 2)
         return "foreground-coordinate"
 
-    def type_text(self, element: Any, text: str, foreground: bool) -> str:
+    def type_text(self, element: Any, text: str, foreground: bool, append: bool = False) -> str:
         editable = _iface(element, "get_editable_text_iface", "get_editable_text", "queryEditableText")
         if editable is not None:
             setter = getattr(editable, "set_text_contents", None)
             if callable(setter):
                 try:
-                    ok = setter(text)
+                    payload = (self.read_text(element) or "") + text if append else text
+                    ok = setter(payload)
                     if ok is not False:
                         return "atspi-editable-text"
                 except Exception:
@@ -422,22 +435,31 @@ class AtspiService:
         application = self._application(target.pid)
         return self._window_at(application, window_index)
 
-    def wait_for(self, app: str, arguments: dict[str, Any], should_exist: bool) -> Any | None:
-        timeout_ms = as_int(arguments, "timeoutMs", 5000, 0, 60000)
-        deadline = time.time() + timeout_ms / 1000.0
+    def wait_for(
+        self,
+        app: str | None,
+        arguments: dict[str, Any],
+        should_exist: bool,
+        default_timeout: float = 7.0,
+    ) -> tuple[Any | None, float]:
+        timeout_sec = optional_timeout(arguments, default_timeout)
+        poll_interval = max(0.05, optional_number(arguments, "pollInterval", 0.5))
+        started = time.time()
+        deadline = started + timeout_sec
         last = None
         while True:
             try:
                 element = self.resolve_element(app, arguments)
                 last = element
                 if should_exist:
-                    return element
+                    return element, round(time.time() - started, 3)
             except ToolError:
                 if not should_exist:
-                    return None
-            if time.time() >= deadline:
-                return last if not should_exist else None
-            time.sleep(0.1)
+                    return None, round(time.time() - started, 3)
+            now = time.time()
+            if now >= deadline:
+                return (last if not should_exist else None), round(now - started, 3)
+            time.sleep(min(poll_interval, max(0.05, deadline - now)))
 
     def menu_items(self, app: str, window_index: int, max_depth: int, max_items: int) -> list[dict[str, Any]]:
         root = self.root_for(app, window_index)

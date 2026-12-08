@@ -10,11 +10,15 @@ from .display import jpeg_encoder, require_display, screenshot_backend
 from .proc import run_argv, which
 from .result import ToolError
 
-MAX_LONGEST_SIDE = 1400
-JPEG_QUALITY = 70  # ImageMagick quality; 0.7 in the contract
+MAX_LONGEST_SIDE = 1280
+JPEG_QUALITY = 75  # ImageMagick quality; 0.75 in the v4 contract
 
 
-def capture_screen() -> tuple[bytes, str, str]:
+def capture_screen(
+    fmt: str = "jpeg",
+    max_longest_side: int = MAX_LONGEST_SIDE,
+    quality: float = 0.75,
+) -> tuple[bytes, str, str]:
     require_display()
     backend = screenshot_backend()
     with tempfile.TemporaryDirectory(prefix="agentcontroller-") as tmp:
@@ -30,11 +34,16 @@ def capture_screen() -> tuple[bytes, str, str]:
         if completed.returncode != 0 or not Path(png).is_file():
             err = completed.stderr.decode("utf-8", "replace").strip()
             raise ToolError(f"Screenshot failed ({mode}): {err or f'exit {completed.returncode}'}")
-        data, mime = _encode(png)
+        data, mime = _encode(png, fmt=fmt, max_longest_side=max_longest_side, quality=quality)
         return data, mime, mode
 
 
-def capture_window_xid(xid: int) -> tuple[bytes, str, str]:
+def capture_window_xid(
+    xid: int,
+    fmt: str = "jpeg",
+    max_longest_side: int = MAX_LONGEST_SIDE,
+    quality: float = 0.75,
+) -> tuple[bytes, str, str]:
     require_display()
     backend = screenshot_backend()
     if backend == "imagemagick-import":
@@ -44,7 +53,7 @@ def capture_window_xid(xid: int) -> tuple[bytes, str, str]:
             if completed.returncode != 0 or not Path(png).is_file():
                 err = completed.stderr.decode("utf-8", "replace").strip()
                 raise ToolError(f"Window screenshot failed: {err or f'exit {completed.returncode}'}")
-            data, mime = _encode(png)
+            data, mime = _encode(png, fmt=fmt, max_longest_side=max_longest_side, quality=quality)
             return data, mime, "imagemagick-import"
     if backend == "grim":
         raise ToolError(
@@ -54,7 +63,15 @@ def capture_window_xid(xid: int) -> tuple[bytes, str, str]:
     raise ToolError(_missing_backend())
 
 
-def capture_region(x: int, y: int, width: int, height: int) -> tuple[bytes, str, str]:
+def capture_region(
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    fmt: str = "jpeg",
+    max_longest_side: int = MAX_LONGEST_SIDE,
+    quality: float = 0.75,
+) -> tuple[bytes, str, str]:
     require_display()
     if width <= 0 or height <= 0:
         raise ToolError("Capture region has invalid bounds.")
@@ -74,37 +91,36 @@ def capture_region(x: int, y: int, width: int, height: int) -> tuple[bytes, str,
         if completed.returncode != 0 or not Path(png).is_file():
             err = completed.stderr.decode("utf-8", "replace").strip()
             raise ToolError(f"Region screenshot failed: {err or f'exit {completed.returncode}'}")
-        data, mime = _encode(png)
+        data, mime = _encode(png, fmt=fmt, max_longest_side=max_longest_side, quality=quality)
         return data, mime, mode
 
 
-def _encode(png_path: str) -> tuple[bytes, str]:
+def _encode(
+    png_path: str,
+    fmt: str = "jpeg",
+    max_longest_side: int = MAX_LONGEST_SIDE,
+    quality: float = 0.75,
+) -> tuple[bytes, str]:
     encoder = jpeg_encoder()
     if encoder is None:
         return Path(png_path).read_bytes(), "image/png"
-    jpeg_path = png_path + ".jpg"
+    target_fmt = "png" if fmt.lower() == "png" else "jpeg"
+    out_path = png_path + (".resized.png" if target_fmt == "png" else ".jpg")
     argv = [encoder]
     if os.path.basename(encoder) == "magick":
         argv.append("convert")
-    argv.extend(
-        [
-            png_path,
-            "-resize",
-            f"{MAX_LONGEST_SIDE}x{MAX_LONGEST_SIDE}>",
-            "-quality",
-            str(JPEG_QUALITY),
-            jpeg_path,
-        ]
-    )
+    argv.extend([png_path, "-resize", f"{max(1, int(max_longest_side))}x{max(1, int(max_longest_side))}>"])
+    if target_fmt == "jpeg":
+        q = max(10, min(100, int(round(quality * 100))))
+        argv.extend(["-quality", str(q)])
+    argv.append(out_path)
     completed = run_argv(argv)
-    if completed.returncode != 0 or not Path(jpeg_path).is_file():
+    if completed.returncode != 0 or not Path(out_path).is_file():
         return Path(png_path).read_bytes(), "image/png"
-    return Path(jpeg_path).read_bytes(), "image/jpeg"
+    return Path(out_path).read_bytes(), ("image/png" if target_fmt == "png" else "image/jpeg")
 
 
 def _missing_backend() -> str:
-    server = screenshot_backend()
-    _ = server
     if which("import") is None and which("grim") is None:
         return (
             "No screenshot backend: install ImageMagick (`import`) on X11, or grim on Wayland."

@@ -7,41 +7,37 @@ internal static class RawInputTools
 {
     internal static void Register(ToolRegistry registry, UiAutomationService automation)
     {
-        var doubleProperties = PointOrSelectorProperties("Allow a real global double-click and temporary focus change.");
-        registry.Register("double_click", "Double-click an element or coordinates. Windows raw input requires explicit foreground:true; focus and cursor are restored afterward.", ToolSchema.Object(doubleProperties, "app"), args =>
+        var doubleProperties = PointOrSelectorProperties("Allow a real global double-click and temporary focus change.", includeWeb: true);
+        registry.Register("double_click", "Double-click an element or coordinates. Windows raw input requires explicit foreground:true; focus and cursor are restored afterward.", ToolSchema.Object(doubleProperties), args =>
         {
             RequireForeground(args, "double_click");
-            var app = AppTools.Required(args, "app");
+            var app = AppTools.ResolveApp(args);
             using var process = AppService.Resolve(app);
             var (x, y) = ResolvePoint(automation, app, args);
             var activated = RawInputService.DoubleClick(process.Id, x, y);
             return Action("foreground-double-click", activated, x, y);
         });
 
-        var rightProperties = PointOrSelectorProperties("Allow a real global right-click and temporary focus change.");
-        registry.Register("right_click", "Right-click an element or coordinates. Windows raw input requires explicit foreground:true; focus and cursor are restored afterward.", ToolSchema.Object(rightProperties, "app"), args =>
+        var rightProperties = PointOrSelectorProperties("Allow a real global right-click and temporary focus change.", includeWeb: false);
+        registry.Register("right_click", "Right-click an element or coordinates. Windows raw input requires explicit foreground:true; focus and cursor are restored afterward.", ToolSchema.Object(rightProperties), args =>
         {
             RequireForeground(args, "right_click");
-            var app = AppTools.Required(args, "app");
+            var app = AppTools.ResolveApp(args);
             using var process = AppService.Resolve(app);
             var (x, y) = ResolvePoint(automation, app, args);
             var activated = RawInputService.RightClick(process.Id, x, y);
             return Action("foreground-right-click", activated, x, y);
         });
 
-        var shortcutProperties = ToolSchema.AppProperties();
+        var shortcutProperties = ToolSchema.TargetProperties();
+        ToolSchema.Merge(shortcutProperties, ToolSchema.WebProperties());
         shortcutProperties["key"] = ToolSchema.String("Key name such as s, return, tab, delete, left, or f5.");
-        shortcutProperties["modifiers"] = new JsonObject
-        {
-            ["type"] = "array",
-            ["items"] = new JsonObject { ["type"] = "string" },
-            ["description"] = "Modifier keys: ctrl, shift, alt/opt, or win/cmd."
-        };
+        shortcutProperties["modifiers"] = ToolSchema.Array("Modifier keys: ctrl, shift, alt/opt, or win/cmd.");
         shortcutProperties["foreground"] = ToolSchema.Boolean("Required on Windows because SendInput is global.", false);
-        registry.Register("send_shortcut", "Send a Windows keyboard chord. Requires explicit foreground:true; the previous foreground window is restored afterward.", ToolSchema.Object(shortcutProperties, "app", "key"), args =>
+        registry.Register("send_shortcut", "Send a Windows keyboard chord. Requires explicit foreground:true; the previous foreground window is restored afterward.", ToolSchema.Object(shortcutProperties, "key"), args =>
         {
             RequireForeground(args, "send_shortcut");
-            using var process = AppService.Resolve(AppTools.Required(args, "app"));
+            using var process = AppService.Resolve(AppTools.ResolveApp(args));
             var modifiers = (args["modifiers"] as JsonArray)?.Select(node => node?.GetValue<string>() ?? string.Empty).ToArray() ?? [];
             var key = AppTools.Required(args, "key");
             var activated = RawInputService.SendShortcut(process.Id, key, modifiers);
@@ -55,17 +51,17 @@ internal static class RawInputTools
             });
         });
 
-        var swipeProperties = ToolSchema.AppProperties();
+        var swipeProperties = ToolSchema.TargetProperties();
         swipeProperties["startX"] = ToolSchema.Number("Start X coordinate.");
         swipeProperties["startY"] = ToolSchema.Number("Start Y coordinate.");
         swipeProperties["endX"] = ToolSchema.Number("End X coordinate.");
         swipeProperties["endY"] = ToolSchema.Number("End Y coordinate.");
-        swipeProperties["duration"] = ToolSchema.Number("Duration in seconds, from 0.05 to 10. Default 0.3.");
+        swipeProperties["duration"] = ToolSchema.Number("Duration in seconds, from 0.05 to 10. Default 0.3.", 0.3);
         swipeProperties["foreground"] = ToolSchema.Boolean("Required on Windows because pointer input is global.", false);
-        registry.Register("swipe", "Swipe from one screen coordinate to another as a mouse drag. Requires explicit foreground:true; focus and cursor are restored afterward.", ToolSchema.Object(swipeProperties, "app", "startX", "startY", "endX", "endY"), args =>
+        registry.Register("swipe", "Drag or swipe gesture from (startX, startY) to (endX, endY). Replaces legacy drag_drop. Requires foreground:true on Windows.", ToolSchema.Object(swipeProperties, "startX", "startY", "endX", "endY"), args =>
         {
             RequireForeground(args, "swipe");
-            using var process = AppService.Resolve(AppTools.Required(args, "app"));
+            using var process = AppService.Resolve(AppTools.ResolveApp(args));
             var sx = Coordinate(args, "startX");
             var sy = Coordinate(args, "startY");
             var ex = Coordinate(args, "endX");
@@ -74,33 +70,14 @@ internal static class RawInputTools
             var activated = RawInputService.Drag(process.Id, sx, sy, ex, ey, duration);
             return Gesture("foreground-swipe", activated, sx, sy, ex, ey, duration);
         });
-
-        var dragProperties = ToolSchema.AppProperties();
-        dragProperties["fromX"] = ToolSchema.Number("Source X coordinate.");
-        dragProperties["fromY"] = ToolSchema.Number("Source Y coordinate.");
-        dragProperties["toX"] = ToolSchema.Number("Target X coordinate.");
-        dragProperties["toY"] = ToolSchema.Number("Target Y coordinate.");
-        dragProperties["duration"] = ToolSchema.Number("Duration in seconds, from 0.05 to 10. Default 0.5.");
-        dragProperties["foreground"] = ToolSchema.Boolean("Required on Windows because pointer input is global.", false);
-        registry.Register("drag_drop", "Drag from one screen coordinate and drop at another. Requires explicit foreground:true; focus and cursor are restored afterward.", ToolSchema.Object(dragProperties, "app", "fromX", "fromY", "toX", "toY"), args =>
-        {
-            RequireForeground(args, "drag_drop");
-            using var process = AppService.Resolve(AppTools.Required(args, "app"));
-            var sx = Coordinate(args, "fromX");
-            var sy = Coordinate(args, "fromY");
-            var ex = Coordinate(args, "toX");
-            var ey = Coordinate(args, "toY");
-            var duration = OptionalNumber(args, "duration", 0.5);
-            var activated = RawInputService.Drag(process.Id, sx, sy, ex, ey, duration);
-            return Gesture("foreground-drag-drop", activated, sx, sy, ex, ey, duration);
-        });
     }
 
-    private static JsonObject PointOrSelectorProperties(string foregroundDescription)
+    private static JsonObject PointOrSelectorProperties(string foregroundDescription, bool includeWeb)
     {
-        var properties = ToolSchema.SelectorProperties();
+        var properties = ToolSchema.SelectorProperties(includeElementId: true, includeWeb: includeWeb, scopeDefault: "window");
         properties["x"] = ToolSchema.Number("Optional screen X coordinate; provide with y instead of an element selector.");
         properties["y"] = ToolSchema.Number("Optional screen Y coordinate; provide with x instead of an element selector.");
+        properties["timeout"] = ToolSchema.Number("Seconds to retry selector lookup before failing.", 4);
         properties["foreground"] = ToolSchema.Boolean(foregroundDescription, false);
         return properties;
     }

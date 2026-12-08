@@ -50,7 +50,7 @@ def _permissions(_args: dict[str, Any]) -> dict[str, Any]:
             "limitations": [
                 "AT-SPI actions and editable text are background-safe; raw input needs foreground:true.",
                 "X11 screenshots use ImageMagick import; Wayland screenshots use grim.",
-                "reset_app_state, start_recording, and stop_recording return explicit unsupported errors.",
+                "reset_app_state, start_recording, stop_recording, list_tabs, and close_tab return explicit unsupported errors.",
             ],
         }
     )

@@ -26,15 +26,22 @@ internal sealed record TargetIdentity(string Raw, IdentityKind Kind, string? Url
 
     internal static TargetIdentity? From(JsonObject args)
     {
-        if (args["url"]?.GetValue<string>() is { } url && ParseUrl(url) is not null)
+        if (args["url"] is JsonValue urlVal && urlVal.TryGetValue<string>(out var url) && ParseUrl(url) is not null)
             return Parse(url);
-        if (args["udid"]?.GetValue<string>() is { } udid && ParseUdid(udid) is not null)
+        if (args["udid"] is JsonValue udidVal && udidVal.TryGetValue<string>(out var udid) && ParseUdid(udid) is not null)
             return Parse(udid);
         foreach (var key in new[] { "app", "target", "bundleId" })
         {
-            if (args[key]?.GetValue<string>() is { Length: > 0 } value)
-                return Parse(value);
+            if (args[key] is JsonValue val)
+            {
+                if (val.TryGetValue<string>(out var value) && value.Length > 0)
+                    return Parse(value);
+                if (!val.TryGetValue<bool>(out _) && val.TryGetValue<int>(out var appPid) && appPid > 0)
+                    return new(appPid.ToString(), IdentityKind.ProcessId, Pid: appPid);
+            }
         }
+        if (args["pid"] is JsonValue pidVal && !pidVal.TryGetValue<bool>(out _) && pidVal.TryGetValue<int>(out var pid) && pid > 0)
+            return new(pid.ToString(), IdentityKind.ProcessId, Pid: pid);
         return null;
     }
 
@@ -57,13 +64,24 @@ internal sealed record TargetIdentity(string Raw, IdentityKind Kind, string? Url
 
 internal sealed class CapabilityRecord
 {
+    internal static readonly HashSet<string> CdpSupportedTools = new(StringComparer.Ordinal)
+    {
+        "snapshot", "open_url", "run_app_code",
+        "screenshot_window", "screenshot_element", "screenshot_screen", "read_all_text"
+    };
+
+    internal static readonly HashSet<string> BlenderSupportedTools = new(StringComparer.Ordinal)
+    {
+        "snapshot", "run_app_code"
+    };
+
     internal static readonly HashSet<string> RoutableTools = new(StringComparer.Ordinal)
     {
-        "snapshot", "describe_screen", "click", "double_click", "right_click", "type_text",
+        "snapshot", "click", "double_click", "right_click", "type_text",
         "read_text", "read_all_text", "assert_visible", "assert_not_visible", "assert_value",
         "wait_for_element", "find_elements", "get_element_tree", "get_element_attributes",
-        "get_focused_element", "screenshot_window", "screenshot_element", "scroll",
-        "scroll_until_visible", "swipe", "drag_drop", "send_shortcut", "open_url", "run_app_code"
+        "get_focused_element", "screenshot_window", "screenshot_element", "screenshot_screen",
+        "scroll", "scroll_until_visible", "swipe", "send_shortcut", "open_url", "run_app_code"
     };
 
     internal required string Target { get; set; }
@@ -78,7 +96,20 @@ internal sealed class CapabilityRecord
     internal JsonArray Candidates { get; set; } = new();
     internal JsonObject Extras { get; set; } = new();
 
-    internal bool Handles(string tool) => Backend is not "ax" and not "hid" && RoutableTools.Contains(tool);
+    internal IReadOnlySet<string> SupportedTools() => Backend switch
+    {
+        "cdp" => CdpSupportedTools,
+        "bpy-lab" or "bpy-ws" => BlenderSupportedTools,
+        _ => new HashSet<string>(StringComparer.Ordinal)
+    };
+
+    internal bool Handles(string tool) => Backend is not "ax" and not "hid" && SupportedTools().Contains(tool);
+
+    internal string UnsupportedMessage(string tool)
+    {
+        var supported = string.Join(", ", SupportedTools().OrderBy(t => t, StringComparer.Ordinal));
+        return $"{tool} is not supported on {Backend} targets on Windows. Supported: {supported}.";
+    }
 
     internal JsonObject ToJson()
     {
@@ -115,16 +146,16 @@ internal static class CapabilityProbe
     internal static CapabilityRecord Classify(TargetIdentity identity)
     {
         if (identity.Kind == IdentityKind.Url && identity.IsHttp)
-            return new() { Target = identity.Raw, Backend = "cdp", Reason = "URL identity — CDP compact a11y refs.", Headless = true };
+            return new() { Target = identity.Raw, Backend = "cdp", Reason = "URL identity: CDP compact a11y refs.", Headless = true };
         if (identity.Kind == IdentityKind.IosSimulator)
-            return new() { Target = identity.Raw, Backend = "ios-sim", Reason = "iOS simulator — macOS AgentController only." };
+            return new() { Target = identity.Raw, Backend = "ios-sim", Reason = "iOS simulator: macOS AgentController only." };
         if (identity.BundleHint is not null && Blender.Contains(identity.BundleHint))
-            return new() { Target = identity.Raw, Backend = "bpy-lab", Reason = "Blender identity — bpy if a socket handshakes." };
+            return new() { Target = identity.Raw, Backend = "bpy-lab", Reason = "Blender identity: bpy if a socket handshakes." };
         if (identity.BundleHint is not null && Chromium.Contains(identity.BundleHint))
-            return new() { Target = identity.Raw, Backend = "cdp", Reason = "Chromium-family browser — CDP when a debug port is reachable." };
+            return new() { Target = identity.Raw, Backend = "cdp", Reason = "Chromium-family browser: CDP when a debug port is reachable." };
         if (identity.BundleHint is not null && Browsers.Contains(identity.BundleHint))
-            return new() { Target = identity.Raw, Backend = "ax", Reason = "Browser without CDP attach — UI Automation of the window." };
-        return new() { Target = identity.Raw, Backend = "ax", Reason = "Native app — UI Automation; HID/focus only as escape hatch." };
+            return new() { Target = identity.Raw, Backend = "ax", Reason = "Browser without CDP attach: UI Automation of the window." };
+        return new() { Target = identity.Raw, Backend = "ax", Reason = "Native app: UI Automation; HID/focus only as escape hatch." };
     }
 
     internal static CapabilityRecord Probe(TargetIdentity identity)
@@ -172,7 +203,7 @@ internal static class CapabilityProbe
             return record;
         }
         record.Backend = "ax";
-        record.Reason = "Chromium without a DevTools port — UI Automation for browser chrome.";
+        record.Reason = "Chromium without a DevTools port: UI Automation for browser chrome.";
         return record;
     }
 
