@@ -757,12 +757,14 @@ extension WebKitPage: WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         if let activeNavigation, navigation !== activeNavigation { return }
-        if pendingLoad != nil,
-           let requested = requestedURL,
+        if let requested = requestedURL,
            !WebKitURLPolicy.isBlank(requested),
-           webView.url == nil || WebKitURLPolicy.isBlank(webView.url!) {
+           webView.url == nil || WebKitURLPolicy.isBlank(webView.url!),
+           pendingLoad != nil || loadError != nil {
             loaded = false
-            loadError = "The page could not be loaded (WebKit finished on about:blank)"
+            if loadError == nil {
+                loadError = "The page could not be loaded (WebKit finished on about:blank)"
+            }
             resumePendingLoad()
             return
         }
@@ -810,7 +812,12 @@ extension WebKitPage: WKNavigationDelegate, WKUIDelegate {
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard navigationAction.targetFrame == nil, let url = navigationAction.request.url else { return nil }
         if WebKitURLPolicy.popupMayOpen(url) {
-            webView.load(URLRequest(url: url))
+            if pendingLoad != nil {
+                requestedURL = url
+                activeNavigation = webView.load(URLRequest(url: url))
+            } else {
+                webView.load(URLRequest(url: url))
+            }
         } else {
             blocked.append("popup refused: \(url.absoluteString.prefix(120))")
         }

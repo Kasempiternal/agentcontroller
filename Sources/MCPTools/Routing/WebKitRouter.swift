@@ -521,30 +521,37 @@ enum WebKitRouter {
         }
         let hasControlKey = text.contains("\n") || text.contains("\r") || text.contains("\t")
         if hasControlKey {
-            await page.settle(0.15)
+            try await Task.sleep(nanoseconds: 150_000_000)
         } else if let before = prepared["before"]?.stringValue {
             let expected = append ? before + text : text
+            // When replacing with identical text, give queued keystrokes a tick to drain before reading back.
+            if !append && text == before {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
             let deadline = Date().addingTimeInterval(min(max(1.5, Double(text.count) * 0.03), 5.0))
             var lastSeen: String?
             var stableCount = 0
             while Date() < deadline {
-                if let read = try? await page.script(WebKitScripts.readElement, arguments: nodeArgs),
-                   let current = read["text"]?.stringValue {
-                    if current == expected { break }
-                    if current != before {
-                        if current == lastSeen {
-                            stableCount += 1
-                            if stableCount >= 4 { break }
-                        } else {
-                            lastSeen = current
-                            stableCount = 0
+                try Task.checkCancellation()
+                if let read = try? await page.script(WebKitScripts.readElement, arguments: nodeArgs) {
+                    if read["stale"]?.boolValue == true { break }
+                    if let current = read["text"]?.stringValue {
+                        if current == expected { break }
+                        if current != before {
+                            if current == lastSeen {
+                                stableCount += 1
+                                if stableCount >= 4 { break }
+                            } else {
+                                lastSeen = current
+                                stableCount = 0
+                            }
                         }
                     }
                 }
-                await page.settle(0.025)
+                try await Task.sleep(nanoseconds: 25_000_000)
             }
         } else {
-            await page.settle(0.1)
+            try await Task.sleep(nanoseconds: 100_000_000)
         }
         return withDialogs(ToolResult.action(success: true, method: "webkit-type"), page)
     }
