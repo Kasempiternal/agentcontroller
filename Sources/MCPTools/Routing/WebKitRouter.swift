@@ -519,7 +519,33 @@ enum WebKitRouter {
         if !(append && text.isEmpty) {
             page.type(text)
         }
-        await page.settle(0.1)
+        let hasControlKey = text.contains("\n") || text.contains("\r") || text.contains("\t")
+        if hasControlKey {
+            await page.settle(0.15)
+        } else if let before = prepared["before"]?.stringValue {
+            let expected = append ? before + text : text
+            let deadline = Date().addingTimeInterval(min(max(1.5, Double(text.count) * 0.03), 5.0))
+            var lastSeen: String?
+            var stableCount = 0
+            while Date() < deadline {
+                if let read = try? await page.script(WebKitScripts.readElement, arguments: nodeArgs),
+                   let current = read["text"]?.stringValue {
+                    if current == expected { break }
+                    if current != before {
+                        if current == lastSeen {
+                            stableCount += 1
+                            if stableCount >= 4 { break }
+                        } else {
+                            lastSeen = current
+                            stableCount = 0
+                        }
+                    }
+                }
+                await page.settle(0.025)
+            }
+        } else {
+            await page.settle(0.1)
+        }
         return withDialogs(ToolResult.action(success: true, method: "webkit-type"), page)
     }
 

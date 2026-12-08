@@ -203,7 +203,7 @@ enum WebKitScripts {
         sel.addRange(range);
       }
     }
-    return JSON.stringify({ handled: false, focused: document.activeElement === el || el.contains(document.activeElement) });
+    return JSON.stringify({ handled: false, focused: document.activeElement === el || el.contains(document.activeElement), before: \(WebJS.readElementValueExpr("el")) });
     """
 
     static let readElement = resolveNodePreamble + """
