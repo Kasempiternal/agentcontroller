@@ -30,6 +30,13 @@ protocol SafariSystem: Sendable {
     func openWindow(bundleId: String, url: URL) async throws -> Int
     func navigate(bundleId: String, windowID: Int, to url: URL) async throws
     func closeWindow(bundleId: String, windowID: Int) async
+    func listTabs(bundleId: String) async throws -> String
+    func closeTab(bundleId: String, windowIndex: Int?, tabIndex: Int?, urlContains: String?) async throws -> String
+}
+
+extension SafariSystem {
+    func listTabs(bundleId: String) async throws -> String { "" }
+    func closeTab(bundleId: String, windowIndex: Int?, tabIndex: Int?, urlContains: String?) async throws -> String { "0\u{1f}" }
 }
 
 /// One Safari window decision at a time. Two calls that arrive together (a snapshot and a
@@ -130,12 +137,12 @@ enum SafariWindows {
                 because = why
                 created = false
                 if !BrowserNavigator.sameDocument(survey.agent?.state.pageURL, url) {
-                    try await perform(browser) { try await system.navigate(bundleId: browser.bundleId, windowID: id, to: url) }
+                    try await perform(browser, pid: pid) { try await system.navigate(bundleId: browser.bundleId, windowID: id, to: url) }
                 }
             case .openFreshWindow(let why):
                 because = why
                 created = true
-                windowID = try await perform(browser) { try await system.openWindow(bundleId: browser.bundleId, url: url) }
+                windowID = try await perform(browser, pid: pid) { try await system.openWindow(bundleId: browser.bundleId, url: url) }
                 registry.set(.init(id: windowID, because: why), forPID: pid)
             }
 
@@ -180,7 +187,7 @@ enum SafariWindows {
     }
 
     /// Apple Events go through here so that every failure reaches the agent in words.
-    private static func perform<T>(_ browser: BrowserTarget, _ body: () async throws -> T) async throws -> T {
+    private static func perform<T>(_ browser: BrowserTarget, pid: pid_t?, _ body: () async throws -> T) async throws -> T {
         FocusWatcher.shared.noteURLHandoff(bundleId: browser.bundleId, selfActivates: false)
         do {
             return try await body()
@@ -189,12 +196,56 @@ enum SafariWindows {
             case .notAllowed: throw SafariWindowError(message: SafariWindowPolicy.notAllowedMessage(browser: browser.name))
             case .timedOut: throw SafariWindowError(message: SafariWindowPolicy.timedOutMessage(browser: browser.name))
             case .windowGone:
-                SafariAgentWindows.shared.removeAll()
+                if let pid {
+                    SafariAgentWindows.shared.forget(pid: pid)
+                }
                 throw SafariWindowError(message: "The \(browser.name) window opened for the agent was closed meanwhile. Call again to get a new one.")
             case .other(let text):
-                throw SafariWindowError(message: "\(browser.name) could not open the page in a window of its own: \(text)")
+                throw SafariWindowError(message: "\(browser.name) could not complete the Apple Event: \(text)")
             }
         }
+    }
+
+    // MARK: - Tab listing and closing (background-safe, zero activation)
+
+    static func listTabs(in browser: BrowserTarget) async throws -> [SafariScripts.TabInfo] {
+        guard isSafariFamily(browser.bundleId) else {
+            throw SafariWindowError(message: "\(browser.name) is not Safari.", isRefusal: true)
+        }
+        guard let pid = await system.pid(bundleId: browser.bundleId) else {
+            return []
+        }
+        let agentID = SafariAgentWindows.shared.entry(forPID: pid)?.id
+        let raw = try await perform(browser, pid: pid) {
+            try await system.listTabs(bundleId: browser.bundleId)
+        }
+        return SafariScripts.parseTabs(raw, agentWindowID: agentID)
+    }
+
+    static func closeTab(
+        in browser: BrowserTarget,
+        windowIndex: Int?,
+        tabIndex: Int?,
+        urlContains: String?
+    ) async throws -> (closed: Int, url: String?) {
+        guard isSafariFamily(browser.bundleId) else {
+            throw SafariWindowError(message: "\(browser.name) is not Safari.", isRefusal: true)
+        }
+        guard tabIndex != nil || (urlContains?.isEmpty == false) else {
+            throw ToolError.missingParameter("tabIndex or urlContains")
+        }
+        guard let pid = await system.pid(bundleId: browser.bundleId) else {
+            return (0, nil)
+        }
+        let raw = try await perform(browser, pid: pid) {
+            try await system.closeTab(
+                bundleId: browser.bundleId,
+                windowIndex: windowIndex,
+                tabIndex: tabIndex,
+                urlContains: urlContains
+            )
+        }
+        return SafariScripts.parseCloseTab(raw)
     }
 
     // MARK: - Which window the other tools use
@@ -355,6 +406,17 @@ struct LiveSafariSystem: SafariSystem {
 
     func closeWindow(bundleId: String, windowID: Int) async {
         _ = try? await Self.osascript(bundleId: bundleId, source: SafariScripts.close, arguments: [String(windowID)])
+    }
+
+    func listTabs(bundleId: String) async throws -> String {
+        try await Self.osascript(bundleId: bundleId, source: SafariScripts.listTabs, arguments: [])
+    }
+
+    func closeTab(bundleId: String, windowIndex: Int?, tabIndex: Int?, urlContains: String?) async throws -> String {
+        let wArg = windowIndex.map(String.init) ?? ""
+        let tArg = tabIndex.map(String.init) ?? ""
+        let uArg = urlContains ?? ""
+        return try await Self.osascript(bundleId: bundleId, source: SafariScripts.closeTab, arguments: [wArg, tArg, uArg])
     }
 
     private static func osascript(bundleId: String, source: (String) -> String, arguments: [String]) async throws -> String {

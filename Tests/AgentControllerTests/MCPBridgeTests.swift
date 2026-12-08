@@ -147,49 +147,49 @@ final class MCPBridgeTests: XCTestCase {
 
     // MARK: - Endpoint cache
 
-    private func tempFiles(port: String?, token: String?) throws -> (String, String, () -> Void) {
+    private func tempEndpointFile(_ contents: String?) throws -> (String, () -> Void) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ac-ep-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let portFile = dir.appendingPathComponent("port").path
-        let tokenFile = dir.appendingPathComponent("token").path
-        if let port { try port.write(toFile: portFile, atomically: true, encoding: .utf8) }
-        if let token { try token.write(toFile: tokenFile, atomically: true, encoding: .utf8) }
-        return (portFile, tokenFile, { try? FileManager.default.removeItem(at: dir) })
+        let endpointFile = dir.appendingPathComponent("mcp-endpoint.json").path
+        if let contents { try contents.write(toFile: endpointFile, atomically: true, encoding: .utf8) }
+        return (endpointFile, { try? FileManager.default.removeItem(at: dir) })
     }
 
     func testResolveCachesUntilToldOtherwise() throws {
         let reads = Counter()
-        let cache = EndpointCache(startupWait: 0) { reads.bump(); return Endpoint(port: 1, token: "t") }
+        let cache = EndpointCache(startupWait: 0, discover: { reads.bump(); return Endpoint(port: 1, token: "t") })
         _ = try cache.resolve()
         _ = try cache.resolve()
-        XCTAssertEqual(reads.value, 1, "the files are read once, not per request")
+        XCTAssertEqual(reads.value, 1, "the endpoint file is read once, not per request")
     }
 
     func testResolveWaitsForTheFilesToAppear() throws {
-        let (portFile, tokenFile, cleanup) = try tempFiles(port: nil, token: nil)
+        let (endpointFile, cleanup) = try tempEndpointFile(nil)
         defer { cleanup() }
-        let cache = EndpointCache(startupWait: 5, pollInterval: 0.02) {
-            try Endpoint.discover(portFile: portFile, tokenFile: tokenFile)
-        }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
-            try? "4242".write(toFile: portFile, atomically: true, encoding: .utf8)
-            try? "secret\n".write(toFile: tokenFile, atomically: true, encoding: .utf8)
+        let cache = EndpointCache(startupWait: 5, pollInterval: 0.02, discover: {
+            try Endpoint.discover(endpointFile: endpointFile)
+        })
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) {
+            try? AgentControllerPaths.writeEndpoint(
+                EndpointRecord(port: 4242, token: "secret", pid: 99),
+                to: URL(fileURLWithPath: endpointFile)
+            )
         }
         let started = Date()
         let endpoint = try cache.resolve()
-        XCTAssertEqual(endpoint, Endpoint(port: 4242, token: "secret"))
-        XCTAssertGreaterThan(Date().timeIntervalSince(started), 0.15)
+        XCTAssertEqual(endpoint, Endpoint(port: 4242, token: "secret", pid: 99))
+        XCTAssertGreaterThan(Date().timeIntervalSince(started), 0.1)
     }
 
     func testResolveGivesUpOnceTheStartupWindowCloses() {
-        let cache = EndpointCache(startupWait: 0.1, pollInterval: 0.02) { throw Endpoint.Failure.notRunning }
+        let cache = EndpointCache(startupWait: 0.1, pollInterval: 0.02, discover: { throw Endpoint.Failure.notRunning })
         XCTAssertThrowsError(try cache.resolve())
     }
 
     func testRefreshReturnsChangedEndpointAndNilForAnUnchangedOne() throws {
         let box = Recorder<Endpoint>()
         let old = Endpoint(port: 1, token: "old")
-        let cache = EndpointCache(startupWait: 0) { box.values.last ?? old }
+        let cache = EndpointCache(startupWait: 0, discover: { box.values.last ?? old })
         box.add(old)
         XCTAssertEqual(try cache.resolve(), old)
 
@@ -234,7 +234,7 @@ final class MCPBridgeTests: XCTestCase {
 
     private func bridge(_ rig: Rig, output: LineOutput, token: String? = nil, port: UInt16? = nil) -> MCPBridge {
         let endpoint = Endpoint(port: port ?? rig.port, token: token ?? rig.token)
-        return MCPBridge(cache: EndpointCache(startupWait: 0) { endpoint }, output: output)
+        return MCPBridge(cache: EndpointCache(startupWait: 0, discover: { endpoint }), output: output)
     }
 
     func testRelayAnswersRequestsAndStaysSilentForNotifications() async throws {
@@ -324,10 +324,10 @@ final class MCPBridgeTests: XCTestCase {
         let stale = Endpoint(port: rig.port, token: "stale")
         let fresh = Endpoint(port: rig.port, token: rig.token)
         let reads = Counter()
-        let cache = EndpointCache(startupWait: 0) {
+        let cache = EndpointCache(startupWait: 0, discover: {
             reads.bump()
             return reads.value == 1 ? stale : fresh
-        }
+        })
         let relay = MCPBridge(cache: cache, output: out)
 
         relay.accept(Wire.request(1, "ping"))
@@ -343,10 +343,10 @@ final class MCPBridgeTests: XCTestCase {
         let dead = Endpoint(port: 1, token: rig.token)   // nothing listens on port 1
         let live = Endpoint(port: rig.port, token: rig.token)
         let reads = Counter()
-        let cache = EndpointCache(startupWait: 0) {
+        let cache = EndpointCache(startupWait: 0, discover: {
             reads.bump()
             return reads.value == 1 ? dead : live
-        }
+        })
         let relay = MCPBridge(cache: cache, output: out)
 
         relay.accept(Wire.request(7, "ping"))
@@ -359,7 +359,7 @@ final class MCPBridgeTests: XCTestCase {
     func testUnreachableServerAnswersRequestsWithAnErrorUnderTheirID() async throws {
         let out = Collector()
         let dead = Endpoint(port: 1, token: "t")
-        let relay = MCPBridge(cache: EndpointCache(startupWait: 0) { dead }, output: out)
+        let relay = MCPBridge(cache: EndpointCache(startupWait: 0, discover: { dead }), output: out)
 
         relay.accept(Data(#"{"jsonrpc":"2.0","id":"req-9","method":"tools/call","params":{}}"#.utf8))
         relay.accept(Data(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.utf8))
@@ -374,7 +374,7 @@ final class MCPBridgeTests: XCTestCase {
     func testMissingEndpointFilesAnswerWithAnErrorRatherThanHanging() async throws {
         let out = Collector()
         let relay = MCPBridge(
-            cache: EndpointCache(startupWait: 0.05, pollInterval: 0.01) { throw Endpoint.Failure.notRunning },
+            cache: EndpointCache(startupWait: 0.05, pollInterval: 0.01, discover: { throw Endpoint.Failure.notRunning }),
             output: out)
         relay.accept(Wire.request(3, "ping"))
         XCTAssertTrue(relay.waitUntilIdle(timeout: 5))
@@ -385,15 +385,29 @@ final class MCPBridgeTests: XCTestCase {
     // MARK: - Where the token may go
 
     func testThePortFileCanOnlyChooseALoopbackPort() throws {
-        for contents in ["80@attacker.example", "4242@attacker.example:80", "99999", "0", "-1", "abc", ""] {
-            let (portFile, tokenFile, cleanup) = try tempFiles(port: contents, token: "secret")
+        let invalidPayloads = [
+            #"{"port":"80@attacker.example","token":"secret","pid":1}"#,
+            #"{"port":99999,"token":"secret","pid":1}"#,
+            #"{"port":0,"token":"secret","pid":1}"#,
+            #"{"port":-1,"token":"secret","pid":1}"#,
+            #"{"port":4242,"token":"","pid":1}"#,
+            #"{"port":4242,"token":"   ","pid":1}"#,
+            "not json",
+        ]
+        for payload in invalidPayloads {
+            let (endpointFile, cleanup) = try tempEndpointFile(payload)
             defer { cleanup() }
-            XCTAssertThrowsError(try Endpoint.discover(portFile: portFile, tokenFile: tokenFile), contents)
+            XCTAssertThrowsError(try Endpoint.discover(endpointFile: endpointFile), payload)
         }
-        let (portFile, tokenFile, cleanup) = try tempFiles(port: " 4242\n", token: "secret\n")
+        let (endpointFile, cleanup) = try tempEndpointFile(nil)
         defer { cleanup() }
-        let endpoint = try Endpoint.discover(portFile: portFile, tokenFile: tokenFile)
+        try AgentControllerPaths.writeEndpoint(
+            EndpointRecord(port: 4242, token: "secret", pid: 777),
+            to: URL(fileURLWithPath: endpointFile)
+        )
+        let endpoint = try Endpoint.discover(endpointFile: endpointFile)
         XCTAssertEqual(endpoint.url.absoluteString, "http://127.0.0.1:4242/mcp")
+        XCTAssertEqual(endpoint.pid, 777)
     }
 
     /// The app restarted (or its listener died) and another account took the port the bridge
@@ -406,10 +420,10 @@ final class MCPBridgeTests: XCTestCase {
         try squatter.start()
         defer { squatter.stop() }
         let reads = Counter()
-        let cache = EndpointCache(startupWait: 0) {
+        let cache = EndpointCache(startupWait: 0, discover: {
             reads.bump()
             return Endpoint(port: reads.value == 1 ? squatter.port : rig.port, token: rig.token)
-        }
+        })
         // The squatter runs in this process, so it stands in for another user's listener here.
         let listener = ListenerCheck(owner: { $0 == squatter.port ? nil : LoopbackListener.owner(port: $0) })
         let out = Collector()
@@ -428,7 +442,7 @@ final class MCPBridgeTests: XCTestCase {
         defer { squatter.stop() }
         let out = Collector()
         let relay = MCPBridge(
-            cache: EndpointCache(startupWait: 0) { Endpoint(port: squatter.port, token: "secret") },
+            cache: EndpointCache(startupWait: 0, discover: { Endpoint(port: squatter.port, token: "secret") }),
             output: out,
             listener: ListenerCheck(owner: { _ in nil }))
 

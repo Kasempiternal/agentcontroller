@@ -4,11 +4,6 @@ import Darwin
 #endif
 
 enum SocketProbe {
-    struct Response: Sendable {
-        let data: Data
-        let connected: Bool
-    }
-
     static func connect(host: String = "127.0.0.1", port: UInt16, timeoutMs: Int = 200) -> Bool {
         (try? roundTrip(host: host, port: port, payload: nil, timeoutMs: timeoutMs)) != nil
     }

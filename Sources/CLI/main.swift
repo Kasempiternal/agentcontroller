@@ -1,13 +1,11 @@
-import Foundation
 import CLICore
+import CoreJSON
+import Foundation
 
-/// `agentcontroller` — drive the running AgentController app from a shell, with no MCP
-/// client in the loop. Same 49 tools, same Focus Guard, same permissions grant.
+/// `agentcontroller`: drive the running AgentController app from a shell without an MCP
+/// client in the loop. Same 52 tools, same Focus Guard, same permissions grant.
 ///
-/// Exit codes are the contract that makes it scriptable: 0 for a tool that did what it
-/// was asked, 1 for a tool that ran and reported failure (`isError`), 2 for a usage or
-/// transport problem. A QA check in a shell script can branch on that without parsing
-/// prose, which is the same reason the assertion tools return MCP `isError`.
+/// Exit codes: 0 for success, 1 for tool-reported failure (`isError`), 2 for usage/transport error.
 enum Exit: Int32 {
     case ok = 0
     case toolFailed = 1
@@ -20,7 +18,7 @@ func fail(_ message: String, _ code: Exit = .usage) -> Never {
 }
 
 let usage = """
-agentcontroller — drive native apps from the shell through the AgentController app.
+agentcontroller: drive native apps from the shell through the AgentController app.
 
 USAGE
   agentcontroller <tool> [key=value ...]   call a tool
@@ -29,13 +27,13 @@ USAGE
   agentcontroller status                   check the app is running and permissions are granted
   agentcontroller mcp                      stdio MCP bridge for an MCP client's server config
   agentcontroller install-claude [--check | --uninstall]
-                                           set up Claude Code: both MCP servers, the autonomy
-                                           rule in ~/.claude/CLAUDE.md, the focus-guard hook
-                                           and the agentcontroller skill (--check changes nothing)
+                                           set up Claude Code (MCP servers, rule, hook, skill)
+  agentcontroller install-antigravity [--check | --uninstall]
+                                           set up Antigravity (MCP servers, rule, focus-guard hook)
 
 ARGUMENTS
   key=value      typed from the tool's own schema, so app=1234 stays the string a PID needs
-  key:=<json>    literal JSON, for arrays and objects: menuPath:='["File","Open…"]'
+  key:=<json>    literal JSON, for arrays and objects: menuPath:='["File","Open..."]'
 
 OPTIONS
   -o, --out <file>   write a screenshot to <file> instead of a temp path
@@ -54,40 +52,27 @@ Every tool is background-safe by default: driving an app from here does not take
 focus, move your cursor, or change your frontmost window.
 """
 
-var words = Array(CommandLine.arguments.dropFirst())
-guard !words.isEmpty else { print(usage); exit(Exit.ok.rawValue) }
-
-var outputPath: String?
-var rawJSON = false
-var filtered: [String] = []
-var index = 0
-while index < words.count {
-    switch words[index] {
-    case "-h", "--help":
-        print(usage)
-        exit(Exit.ok.rawValue)
-    case "--json":
-        rawJSON = true
-    case "-o", "--out":
-        index += 1
-        guard index < words.count else { fail("-o needs a file path") }
-        outputPath = words[index]
-    default:
-        filtered.append(words[index])
-    }
-    index += 1
+let parsed: CLICommand
+do {
+    parsed = try CLICommand.parse(Array(CommandLine.arguments.dropFirst()))
+} catch {
+    fail("\(error)")
 }
-words = filtered
-guard let command = words.first else { print(usage); exit(Exit.ok.rawValue) }
-let rest = Array(words.dropFirst())
+
+if parsed.showHelp {
+    print(usage)
+    exit(Exit.ok.rawValue)
+}
+
+let command = parsed.command
+let rest = parsed.rest
+let outputPath = parsed.outputPath
+let rawJSON = parsed.rawJSON
 
 func connect() -> Endpoint {
     do { return try Endpoint.discover() } catch { fail("\(error)") }
 }
 
-/// Pretty-print JSON so a human reading the terminal gets something legible. The MCP
-/// server deliberately emits compact JSON to save an agent's tokens; a shell user pays no
-/// token cost and wants the newlines.
 func printJSON(_ value: Any) {
     if let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]),
        let text = String(data: data, encoding: .utf8) {
@@ -95,24 +80,6 @@ func printJSON(_ value: Any) {
     } else {
         print(value)
     }
-}
-
-/// One line out of a paragraph written for an agent. Splitting on "." alone cuts
-/// "(e.g. 'com.apple.TextEdit')" down to "(e", so the break is a period followed by a
-/// space and a capital — and the line is truncated rather than wrapped, because the whole
-/// point of the listing is one tool per row.
-func summarize(_ description: String) -> String {
-    let limit = 96
-    var sentence = description
-    let characters = Array(description)
-    for i in 0..<max(0, characters.count - 2) where characters[i] == "." && characters[i + 1] == " " {
-        if characters[i + 2].isUppercase {
-            sentence = String(characters[0...i])
-            break
-        }
-    }
-    guard sentence.count > limit else { return sentence }
-    return String(sentence.prefix(limit - 1)) + "…"
 }
 
 func listTools(_ endpoint: Endpoint, filter: String?) {
@@ -129,7 +96,8 @@ func listTools(_ endpoint: Endpoint, filter: String?) {
     guard !matching.isEmpty else { fail("No tool matches '\(filter ?? "")'.", .toolFailed) }
     for tool in matching {
         let name = tool["name"] as? String ?? "?"
-        print("\(name.padding(toLength: max(24, name.count + 1), withPad: " ", startingAt: 0))\(summarize(tool["description"] as? String ?? ""))")
+        let summary = CLICommand.summarize(tool["description"] as? String ?? "")
+        print("\(name.padding(toLength: max(24, name.count + 1), withPad: " ", startingAt: 0))\(summary)")
     }
 }
 
@@ -177,9 +145,20 @@ func status(_ endpoint: Endpoint) {
     } catch { fail("\(error)") }
 }
 
-/// Unwrap an MCP tool result for a terminal. A single JSON text block is the common case
-/// and is reprinted as formatted JSON; an image block is written to a file, because a
-/// megabyte of base64 in a scrollback helps nobody.
+func runInstaller(kitName: String, homeKitDir: URL, resourceSubpath: String, fallbackHint: String) -> Never {
+    let appCandidates = AgentControllerPaths.installedAppPaths().map {
+        "\($0)/Contents/Resources/\(resourceSubpath)/install.sh"
+    }
+    let candidates = [homeKitDir.appendingPathComponent("install.sh").path] + appCandidates
+    guard let script = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
+        fail("The \(kitName) kit is not installed. Launch AgentController once, or run \(fallbackHint) from a checkout.")
+    }
+    let argv = ["/bin/bash", script] + rest
+    var cArgs = argv.map { strdup($0) } + [nil]
+    execv("/bin/bash", &cArgs)
+    fail("Could not run \(script): \(String(cString: strerror(errno)))")
+}
+
 func present(_ result: [String: Any], outputPath: String?) -> Exit {
     let isError = result["isError"] as? Bool ?? false
     let content = result["content"] as? [[String: Any]] ?? []
@@ -193,9 +172,7 @@ func present(_ result: [String: Any], outputPath: String?) -> Exit {
             }
             let mime = item["mimeType"] as? String ?? "image/png"
             let suffix = mime.hasSuffix("png") ? "png" : "jpg"
-            let path = outputPath ?? FileManager.default.temporaryDirectory
-                .appendingPathComponent("agentcontroller-\(Int(Date().timeIntervalSince1970)).\(suffix)")
-                .path
+            let path = outputPath ?? CLICommand.uniqueTempImagePath(suffix: suffix)
             do {
                 try bytes.write(to: URL(fileURLWithPath: path))
                 print("\(path)  (\(bytes.count) bytes, \(mime))")
@@ -204,8 +181,6 @@ func present(_ result: [String: Any], outputPath: String?) -> Exit {
             }
         default:
             let text = item["text"] as? String ?? ""
-            // Most results are a JSON object serialized into a text block. Reformat it
-            // when it parses, print it verbatim when it does not (errors are prose).
             if let parsed = try? JSONSerialization.jsonObject(with: Data(text.utf8)) {
                 printJSON(parsed)
             } else {
@@ -230,24 +205,22 @@ case "status":
     status(connect())
 
 case "install-claude":
-    // The kit the app installs from its bundle; a checkout's copy when run from source.
-    let candidates = [
-        "\(NSHomeDirectory())/.agentcontroller/claude/install.sh",
-        "/Applications/AgentController.app/Contents/Resources/claude/install.sh",
-        "\(NSHomeDirectory())/Applications/AgentController.app/Contents/Resources/claude/install.sh",
-    ]
-    guard let script = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
-        fail("The Claude Code kit is not installed. Launch AgentController once (it installs ~/.agentcontroller/claude), or run Integrations/claude/install.sh from a checkout.")
-    }
-    let argv = ["/bin/bash", script] + rest
-    var cArgs = argv.map { strdup($0) } + [nil]
-    execv("/bin/bash", &cArgs)
-    fail("Could not run \(script): \(String(cString: strerror(errno)))")
+    runInstaller(
+        kitName: "Claude Code",
+        homeKitDir: AgentControllerPaths.claudeKitDir(),
+        resourceSubpath: "claude",
+        fallbackHint: "Integrations/claude/install.sh"
+    )
+
+case "install-antigravity":
+    runInstaller(
+        kitName: "Antigravity",
+        homeKitDir: AgentControllerPaths.antigravityKitDir(),
+        resourceSubpath: "antigravity",
+        fallbackHint: "Integrations/antigravity/install.sh"
+    )
 
 case "mcp":
-    // stdout is the protocol channel from here on; nothing else may print to it.
-    // `--check` is how the app learns this binary has the subcommand (an older CLI would
-    // treat `mcp` as an unknown tool and exit 2).
     if rest.first == "--check" {
         print("agentcontroller mcp: ok")
         exit(Exit.ok.rawValue)

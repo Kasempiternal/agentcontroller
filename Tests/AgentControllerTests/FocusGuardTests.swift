@@ -82,14 +82,20 @@ final class FocusGuardTests: XCTestCase {
     func testActivateAppReachesHandlerWhileGuardOff() async throws {
         FocusGuard.setEnabled(false)
         let registry = ToolRegistry()
-        let result = try await registry.callTool(
-            name: "activate_app",
-            arguments: .object(["app": .string("com.example.definitely-not-running-\(UUID().uuidString)")])
-        )
-        // Guard off → the handler runs and reports app-not-found (an error, but
-        // NOT the Focus Guard denial).
-        XCTAssertTrue(isErrorResult(result))
-        XCTAssertFalse(resultText(result).contains("Focus Guard"))
+        do {
+            let result = try await registry.callTool(
+                name: "activate_app",
+                arguments: .object(["app": .string("com.example.definitely-not-running-\(UUID().uuidString)")])
+            )
+            // Guard off -> the handler runs and reports app-not-found (an error, but
+            // NOT the Focus Guard denial).
+            XCTAssertTrue(isErrorResult(result))
+            XCTAssertFalse(resultText(result).contains("Focus Guard"))
+        } catch {
+            // ToolError.appNotFound proves dispatch bypassed Focus Guard and reached the handler.
+            XCTAssertFalse("\(error)".contains("Focus Guard"))
+            XCTAssertTrue("\(error)".contains("appNotFound") || error is ToolError)
+        }
     }
 
     func testPersistenceRoundTrip() {

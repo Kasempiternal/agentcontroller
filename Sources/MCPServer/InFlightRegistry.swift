@@ -34,11 +34,16 @@ actor InFlightRegistry {
     }
 
     /// Returns the token to pass to `finish`, or nil when a cancel for this key already
-    /// arrived — in which case `cancel` has been invoked and the caller must not wait on it.
+    /// arrived (in which case `cancel` has been invoked and the caller must not wait on it).
+    /// If the same `(client, id)` is already running, the superseded entry is cancelled
+    /// before being replaced so it cannot leak uncancellable work.
     func register(_ key: Key, cancel: @escaping @Sendable () -> Void) -> UInt64? {
         if let stamp = tombstones.removeValue(forKey: key), Date().timeIntervalSince(stamp) < tombstoneTTL {
             cancel()
             return nil
+        }
+        if let previous = running[key] {
+            previous.cancel()
         }
         nextToken += 1
         running[key] = Entry(token: nextToken, cancel: cancel)

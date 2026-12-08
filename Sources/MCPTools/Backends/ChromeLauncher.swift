@@ -1,4 +1,5 @@
 import Foundation
+import os
 import PortOwnership
 import MCPServer
 #if canImport(Darwin)
@@ -26,36 +27,52 @@ final class OwnedChrome: @unchecked Sendable {
 }
 
 enum OwnedChromeRegistry {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var chrome: OwnedChrome?
+    private struct State: Sendable {
+        var chrome: OwnedChrome?
+        var shuttingDown = false
+    }
+
+    private static let state = OSAllocatedUnfairLock(initialState: State())
 
     static var current: OwnedChrome? {
-        lock.lock()
-        defer { lock.unlock() }
-        return chrome
+        state.withLock { $0.chrome }
     }
 
-    static func set(_ value: OwnedChrome) {
-        lock.lock()
-        chrome = value
-        lock.unlock()
+    static var isShuttingDown: Bool {
+        state.withLock { $0.shuttingDown }
     }
 
-    static func take() -> OwnedChrome? {
-        lock.lock()
-        defer { lock.unlock() }
-        let value = chrome
-        chrome = nil
-        return value
+    /// Registers `value` if shutdown has not started. Returns false when shutdown raced with launch,
+    /// signalling the caller to terminate `value` immediately instead of leaking a zombie browser.
+    @discardableResult
+    static func set(_ value: OwnedChrome) -> Bool {
+        state.withLock { s in
+            guard !s.shuttingDown else { return false }
+            s.chrome = value
+            return true
+        }
+    }
+
+    static func take(beginShutdown: Bool = false) -> OwnedChrome? {
+        state.withLock { s in
+            if beginShutdown { s.shuttingDown = true }
+            let value = s.chrome
+            s.chrome = nil
+            return value
+        }
+    }
+
+    static func resetShutdown() {
+        state.withLock { $0.shuttingDown = false }
     }
 }
 
 /// Process-wide teardown for the app's quit path. Synchronous on purpose:
 /// `applicationWillTerminate` returns, and the process exits, before a detached Task
-/// would get to run — and the headless Chrome this app owns would be orphaned for good.
+/// would get to run - and the headless Chrome this app owns would be orphaned for good.
 public enum BackendLifecycle {
     public static func shutdown() {
-        OwnedChromeRegistry.take()?.terminate()
+        OwnedChromeRegistry.take(beginShutdown: true)?.terminate()
     }
 }
 
@@ -63,6 +80,7 @@ enum ChromeLauncher {
     struct PageTarget: Sendable, Equatable {
         var id: String
         var url: String
+        var title: String = ""
         var webSocketDebuggerURL: URL
     }
 
@@ -99,9 +117,17 @@ enum ChromeLauncher {
     // MARK: - Discovery
 
     /// Socket probe first (80ms, off the cooperative pool), HTTP only for ports that
-    /// accepted. The previous order did a blocking `Data(contentsOf:)` against every
-    /// candidate before it ever checked whether anything was listening.
-    static func findExistingDebugPort() async -> UInt16? {
+    /// accepted. When `bundleId` (a bundle ID or spoken browser alias like "Microsoft Edge" /
+    /// "Google Chrome") is provided, ONLY a port owned by that exact browser bundle is returned,
+    /// never falling through to an arbitrary debug port owned by another browser.
+    static func findExistingDebugPort(forBundleId bundleId: String? = nil) async -> UInt16? {
+        if let bundleId, !bundleId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let canonical = BrowserResolver.canonicalBundleId(for: bundleId),
+                  AppCatalog.chromiumCDPBundles.contains(canonical) else {
+                return nil
+            }
+            return await AttachedChrome.port(forBundleId: canonical)
+        }
         for port in candidatePorts() {
             // Another account can sit on 9222 while the user's Chrome is closed and answer
             // /json/version like a browser; attaching would hand it every key the agent types,
@@ -219,7 +245,12 @@ enum ChromeLauncher {
               let wsURL = debuggerSocketURL(ws, port: port) else { return nil }
         let type = item["type"]?.stringValue ?? "page"
         guard type == "page" || type == "webview" else { return nil }
-        return PageTarget(id: item["id"]?.stringValue ?? ws, url: item["url"]?.stringValue ?? "", webSocketDebuggerURL: wsURL)
+        return PageTarget(
+            id: item["id"]?.stringValue ?? ws,
+            url: item["url"]?.stringValue ?? "",
+            title: item["title"]?.stringValue ?? "",
+            webSocketDebuggerURL: wsURL
+        )
     }
 
     /// The one session for every loopback connection in this module (DevTools HTTP, the CDP
@@ -249,10 +280,17 @@ enum ChromeLauncher {
     // MARK: - Owned browser
 
     static func launchOwned(headless: Bool) async throws -> OwnedChrome {
+        if OwnedChromeRegistry.isShuttingDown {
+            throw CancellationError()
+        }
         guard let binary = findBinary() else {
             throw ToolError.actionFailed("No Chromium browser found")
         }
         await reapStaleOwnedChrome()
+        try Task.checkCancellation()
+        if OwnedChromeRegistry.isShuttingDown {
+            throw CancellationError()
+        }
 
         let port = try freePort()
         try FileManager.default.createDirectory(at: profileDirectory, withIntermediateDirectories: true)
@@ -279,13 +317,16 @@ enum ChromeLauncher {
         let chrome = OwnedChrome(process: process, port: port)
         for _ in 0..<100 {
             if await browserName(port: port) != nil {
+                if Task.isCancelled || OwnedChromeRegistry.isShuttingDown {
+                    chrome.terminate()
+                    throw CancellationError()
+                }
                 // Written only now that this Chrome is known to be the one serving our port.
-                // A launch that lost the profile lock to another copy of the app exits at
-                // once having answered nothing, and the pid file at that path is THAT
-                // copy's: writing ours first and deleting it on failure erased its record
-                // of the Chrome it has to reap after a crash.
                 try? "\(process.processIdentifier) \(getpid())".write(to: pidFile, atomically: true, encoding: .utf8)
-                OwnedChromeRegistry.set(chrome)
+                guard OwnedChromeRegistry.set(chrome) else {
+                    chrome.terminate()
+                    throw CancellationError()
+                }
                 return chrome
             }
             guard process.isRunning else {

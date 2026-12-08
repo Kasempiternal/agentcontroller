@@ -47,6 +47,44 @@ public enum LoopbackListener {
         return false
     }
 
+    /// Connected and graceful-teardown TCP states on the server side of a loopback request.
+    /// Foreign-user sockets are never visible in `currentUserPIDs()`, so matching teardown
+    /// states prevents false rejections when `Connection: close` transitions before the scan ends.
+    private static let peerConnectedOrClosingStates: Set<Int32> = [
+        TSI_S_ESTABLISHED,
+        TSI_S__CLOSE_WAIT,
+        TSI_S_FIN_WAIT_1,
+        TSI_S_FIN_WAIT_2,
+        TSI_S_CLOSING,
+        TSI_S_LAST_ACK,
+        TSI_S_TIME_WAIT,
+    ]
+
+    /// True when no established TCP connection to `127.0.0.1:<port>` remains open (e.g. fast
+    /// `Connection: close` already completed) OR every established connection is owned by this user.
+    /// Catches an active foreign-peer TOCTOU swap without false-failing closed loopback replies.
+    public static func allConnectedPeersBelongToCurrentUserOrClosed(port: UInt16) -> Bool {
+        func openLocalPorts() -> Set<UInt16> {
+            Set(tcpSockets(of: getpid()).filter {
+                $0.state == TSI_S_ESTABLISHED && $0.foreignPort == port && $0.foreignAddress == loopback
+            }.map(\.localPort))
+        }
+        let ours = openLocalPorts()
+        guard !ours.isEmpty else { return true }
+        var unmatched = ours
+        for pid in currentUserPIDs() {
+            for socket in tcpSockets(of: pid)
+            where peerConnectedOrClosingStates.contains(socket.state) && socket.localPort == port
+                && socket.localAddress == loopback && socket.foreignAddress == loopback {
+                unmatched.remove(socket.foreignPort)
+            }
+            if unmatched.isEmpty { return true }
+        }
+        // Re-check our own process: if any unmatched client socket already closed during the scan
+        // (e.g. pipelined 204 Connection: close), it is no longer an active foreign connection.
+        return unmatched.intersection(openLocalPorts()).isEmpty
+    }
+
     // MARK: - libproc
 
     private static let loopback = in_addr_t(0x7F00_0001).bigEndian

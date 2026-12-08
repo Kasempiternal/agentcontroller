@@ -1,6 +1,8 @@
 import AppKit
 import CryptoKit
 import Foundation
+import AccessibilityEngine
+import CoreJSON
 import MCPServer
 import ObjectiveC
 import WebKit
@@ -73,7 +75,34 @@ final class WebKitBackend {
 
     func page(key: String) -> WebKitPage? { pages[key] }
 
+    struct PageSummary: Equatable, Sendable {
+        var key: String
+        var profile: String
+        var page: String
+        var url: String
+        var title: String
+        var active: Bool
+    }
+
     var openPageKeys: [String] { pages.keys.sorted() }
+
+    func listPages() -> [PageSummary] {
+        let mostRecent = pages.max(by: { $0.value.lastUsed < $1.value.lastUsed })?.key
+        return pages.keys.sorted().compactMap { key in
+            guard let page = pages[key] else { return nil }
+            let parts = key.split(separator: "/", maxSplits: 1).map(String.init)
+            let profile = parts.first ?? "default"
+            let name = parts.count > 1 ? parts[1] : "main"
+            return PageSummary(
+                key: key,
+                profile: profile,
+                page: name,
+                url: page.currentURL ?? "",
+                title: page.web.title ?? "",
+                active: key == mostRecent
+            )
+        }
+    }
 
     /// The page for `key`, created (with the profile's own persistent store) when missing.
     func page(profile: String, name: String, options: Options) -> WebKitPage {
@@ -109,6 +138,8 @@ final class WebKitBackend {
 
     private func releaseActivity() {
         guard pages.isEmpty else { return }
+        reaper?.cancel()
+        reaper = nil
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
         for token in observers {
@@ -144,6 +175,7 @@ final class WebKitBackend {
 
     func close(key: String) {
         pages.removeValue(forKey: key)?.shutDown()
+        Task { await HandleRegistry.shared.evict(scope: .webkit(key)) }
         releaseActivity()
     }
 
@@ -268,6 +300,8 @@ final class WebKitPage: NSObject {
     private(set) var colorScheme: WebKitBackend.ColorScheme = .light
 
     private var pendingLoad: CheckedContinuation<Void, Never>?
+    private var loadToken: UInt64 = 0
+    private var loadTimer: Task<Void, Never>?
     private var nextEventNumber = 1
     private let world = WKContentWorld.world(name: "agentcontroller.webkit")
 
@@ -309,8 +343,7 @@ final class WebKitPage: NSObject {
     }
 
     func shutDown() {
-        pendingLoad?.resume()
-        pendingLoad = nil
+        resumePendingLoad()
         web.navigationDelegate = nil
         web.uiDelegate = nil
         web.stopLoading()
@@ -383,8 +416,8 @@ final class WebKitPage: NSObject {
         loadError = nil
         statusCode = nil
         crashed = false
-        pendingLoad?.resume()
-        pendingLoad = nil
+        resumePendingLoad()
+        loadToken &+= 1
         if url.isFileURL {
             // Read access ends at the file's own folder: never an ancestor, never the home folder.
             let file = url.standardizedFileURL
@@ -394,26 +427,30 @@ final class WebKitPage: NSObject {
             agentStartedURL = WebKitURLPolicy.withoutFragment(url)
             web.load(URLRequest(url: url))
         }
-        return await waitForLoad(timeout: timeout)
+        return await waitForLoad(token: loadToken, timeout: timeout)
     }
 
     func reload(timeout: TimeInterval = WebKitBackend.loadTimeout) async -> LoadOutcome {
         loaded = false
         loadError = nil
         statusCode = nil
-        pendingLoad?.resume()
-        pendingLoad = nil
+        crashed = false
+        resumePendingLoad()
+        loadToken &+= 1
         web.reload()
-        return await waitForLoad(timeout: timeout)
+        return await waitForLoad(token: loadToken, timeout: timeout)
     }
 
-    private func waitForLoad(timeout: TimeInterval) async -> LoadOutcome {
-        if !loaded && loadError == nil && !crashed {
+    private func waitForLoad(token: UInt64, timeout: TimeInterval) async -> LoadOutcome {
+        if !loaded && loadError == nil && !crashed && loadToken == token {
+            let clamped = timeout.isFinite ? min(max(timeout, 0.1), 300) : WebKitBackend.loadTimeout
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 pendingLoad = continuation
-                Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: UInt64(max(timeout, 0.1) * 1_000_000_000))
-                    self?.resumePendingLoad()
+                loadTimer?.cancel()
+                loadTimer = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    self?.resumePendingLoad(ifToken: token)
                 }
             }
         }
@@ -421,7 +458,10 @@ final class WebKitPage: NSObject {
         return LoadOutcome(loaded: loaded, error: crashed ? "The page's web process crashed." : loadError, timedOut: timedOut)
     }
 
-    fileprivate func resumePendingLoad() {
+    fileprivate func resumePendingLoad(ifToken expected: UInt64? = nil) {
+        if let expected, expected != loadToken { return }
+        loadTimer?.cancel()
+        loadTimer = nil
         let continuation = pendingLoad
         pendingLoad = nil
         continuation?.resume()
@@ -438,22 +478,27 @@ final class WebKitPage: NSObject {
     func script(_ body: String, arguments: [String: Any] = [:], inPageWorld: Bool = false,
                 timeout: TimeInterval = WebKitBackend.scriptTimeout) async throws -> JSONValue {
         touch()
+        let clamped = timeout.isFinite ? min(max(timeout, 0.1), 300) : WebKitBackend.scriptTimeout
         let text: String? = try await withThrowingTaskGroup(of: String?.self) { group in
             group.addTask { @MainActor [self] in
-                let result = try await self.web.callAsyncJavaScript(
-                    body, arguments: arguments, in: nil, contentWorld: inPageWorld ? .page : self.world)
-                return result as? String
+                do {
+                    let result = try await self.web.callAsyncJavaScript(
+                        body, arguments: arguments, in: nil, contentWorld: inPageWorld ? .page : self.world)
+                    return result as? String
+                } catch {
+                    throw WebKitBackend.Failure(message: WebJS.formatWebKitError(error))
+                }
             }
             group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                throw WebKitBackend.Failure(message: "The page did not answer within \(Int(timeout))s (a script that never returns, or the page's web process is stuck).")
+                try await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+                throw WebKitBackend.Failure(message: "The page did not answer within \(Int(clamped))s (a script that never returns, or the page's web process is stuck).")
             }
             defer { group.cancelAll() }
             return try await group.next() ?? nil
         }
         guard let text, let data = text.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { return .null }
-        return JSONValue(any: object)
+        return JSONValue(foundationObject: object)
     }
 
     /// What the page itself reports: also the proof that it is not being throttled.
@@ -542,7 +587,10 @@ final class WebKitPage: NSObject {
             switch character {
             case "\n", "\r": key(.returnKey)
             case "\t": key(.tab)
-            default: key(WebKitKey(characters: String(character), keyCode: 0))
+            default:
+                let str = String(character)
+                let code = InputSimulator.keyCode(for: str.lowercased()) ?? 0
+                key(WebKitKey(characters: str, keyCode: code))
             }
         }
     }
@@ -582,7 +630,8 @@ struct WebKitKey: Sendable {
         case "right": return WebKitKey(characters: String(UnicodeScalar(0xF703)!), keyCode: 124)
         default:
             guard name.count == 1 else { return nil }
-            return WebKitKey(characters: name, keyCode: 0)
+            let code = InputSimulator.keyCode(for: name.lowercased()) ?? 0
+            return WebKitKey(characters: name, keyCode: code)
         }
     }
 }
@@ -777,21 +826,5 @@ extension WebKitPage: WKNavigationDelegate, WKUIDelegate {
                  completionHandler: @escaping ([URL]?) -> Void) {
         dialogs.append("file chooser (cancelled)")
         completionHandler(nil)
-    }
-}
-
-extension JSONValue {
-    /// From what `JSONSerialization` produced.
-    init(any value: Any) {
-        switch value {
-        case let object as [String: Any]: self = .object(object.mapValues { JSONValue(any: $0) })
-        case let array as [Any]: self = .array(array.map { JSONValue(any: $0) })
-        case let string as String: self = .string(string)
-        case let number as NSNumber:
-            if CFGetTypeID(number) == CFBooleanGetTypeID() { self = .bool(number.boolValue) }
-            else if number.doubleValue == number.doubleValue.rounded(), abs(number.doubleValue) < 1e15 { self = .int(number.intValue) }
-            else { self = .double(number.doubleValue) }
-        default: self = .null
-        }
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Serial lanes that own all Accessibility (AXUIElement) and CGEvent work.
 ///
@@ -41,10 +42,10 @@ import Foundation
 /// MainActor — perform those in a separate `await MainActor.run { … }` before/after the
 /// `run` block.
 public actor AXExecutor {
-    private let queue: DispatchSerialQueue
+    private let queue: DispatchSerialQueue?
 
     public nonisolated var unownedExecutor: UnownedSerialExecutor {
-        queue.asUnownedSerialExecutor()
+        queue?.asUnownedSerialExecutor() ?? MainActor.sharedUnownedExecutor
     }
 
     /// Lane for operations that drive system-wide HID (`foreground: true`): they move one
@@ -55,8 +56,13 @@ public actor AXExecutor {
     /// synchronous posting inside it.
     public static let globalInput = AXExecutor(label: "agentcontroller.ax.globalInput")
 
-    private static let registryLock = NSLock()
-    nonisolated(unsafe) private static var lanes: [pid_t: AXExecutor] = [:]
+    /// In-process AX calls (`pid == getpid()`) short-circuit synchronously on the caller's
+    /// thread inside HIServices and invoke AppKit/SwiftUI view updates. Running them on a
+    /// background queue causes an ABBA deadlock between `NSViewHierarchyLock` on the main
+    /// thread and SwiftUI's `UpdateGroup` lock on the AX queue; isolate self-PID work to MainActor.
+    private static let selfLane = AXExecutor(useMainActor: true)
+
+    private static let lanes = OSAllocatedUnfairLock<[pid_t: AXExecutor]>(initialState: [:])
 
     /// Evict dead-process lanes once the registry grows past this. A lane is an object plus
     /// an idle dispatch queue, so the bound is about not leaking unboundedly across a long
@@ -67,30 +73,36 @@ public actor AXExecutor {
         queue = DispatchSerialQueue(label: label, qos: .userInitiated)
     }
 
+    private init(useMainActor: Bool) {
+        queue = useMainActor ? nil : DispatchSerialQueue(label: "agentcontroller.ax.default", qos: .userInitiated)
+    }
+
     /// The serial lane for PID-targeted work on `pid`. Work on different apps runs
     /// concurrently; work on the same app stays strictly ordered.
     public static func app(_ pid: pid_t) -> AXExecutor {
-        registryLock.lock()
-        defer { registryLock.unlock() }
-        if let existing = lanes[pid] { return existing }
-        if lanes.count >= laneEvictionThreshold {
-            // Drop lanes whose process is gone. Safe at any moment: a lane holds no
-            // state, so a dropped-then-recreated lane is indistinguishable from the
-            // original except that in-flight work on the old instance keeps running
-            // on it — and that work is for a PID that no longer exists.
-            for (existingPID, _) in lanes where kill(existingPID, 0) != 0 {
-                lanes.removeValue(forKey: existingPID)
+        if pid == getpid() { return selfLane }
+        return lanes.withLock { table in
+            if let existing = table[pid] { return existing }
+            if table.count >= laneEvictionThreshold {
+                // Drop lanes whose process is gone. Safe at any moment: a lane holds no
+                // state, so a dropped-then-recreated lane is indistinguishable from the
+                // original except that in-flight work on the old instance keeps running
+                // on it — and that work is for a PID that no longer exists.
+                for (existingPID, _) in table where kill(existingPID, 0) != 0 {
+                    table.removeValue(forKey: existingPID)
+                }
             }
+            let lane = AXExecutor(label: "agentcontroller.ax.app.\(pid)")
+            table[pid] = lane
+            return lane
         }
-        let lane = AXExecutor(label: "agentcontroller.ax.app.\(pid)")
-        lanes[pid] = lane
-        return lane
     }
 
     /// Pick the lane an operation belongs on: the app's own lane normally, the shared
     /// global-input lane when the operation drives system-wide HID.
     public static func lane(pid: pid_t, foreground: Bool) -> AXExecutor {
-        foreground ? globalInput : app(pid)
+        if pid == getpid() { return selfLane }
+        return foreground ? globalInput : app(pid)
     }
 
     /// Run a synchronous AX/CGEvent body off the MainActor, serialized against other work
@@ -118,8 +130,6 @@ public actor AXExecutor {
 
     /// Number of live lanes. Test/diagnostic use only.
     public static var laneCount: Int {
-        registryLock.lock()
-        defer { registryLock.unlock() }
-        return lanes.count
+        lanes.withLock { $0.count }
     }
 }

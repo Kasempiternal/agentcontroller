@@ -117,17 +117,11 @@ public enum MCPLine {
         return String(data: data, encoding: .utf8)
     }
 
-    /// Same pattern the bash bridge used. Only the head of the line is searched: a truncated
-    /// line that still carries its id carries it early, and a megabyte of garbage is not worth
-    /// a regular expression.
-    private static let idPattern = try! NSRegularExpression(
-        pattern: #""id"\s*:\s*("(?:\\.|[^"\\])*"|-?[0-9]+)"#)
+    private static let idPattern = #/"id"\s*:\s*("(?:\\.|[^"\\])*"|-?[0-9]+)/#
 
     private static func scrapeID(_ line: Data) -> String? {
         let head = String(decoding: line.prefix(4096), as: UTF8.self)
-        let range = NSRange(head.startIndex..., in: head)
-        guard let match = idPattern.firstMatch(in: head, range: range),
-              let token = Range(match.range(at: 1), in: head) else { return nil }
-        return String(head[token])
+        guard let match = head.firstMatch(of: idPattern) else { return nil }
+        return String(match.output.1)
     }
 }

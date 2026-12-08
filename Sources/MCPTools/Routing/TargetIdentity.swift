@@ -1,9 +1,8 @@
 import Foundation
-import MCPServer
+import CoreJSON
 
-/// What the agent named as the thing to drive. One string, several shapes:
-/// bundle ID, app name, PID, URL, or iOS simulator UDID. The router — not the
-/// agent — decides which backend that identity deserves.
+/// What the agent named as the thing to drive. One identity covering bundle ID, app name,
+/// PID (from `pid` or `app`), URL, or iOS simulator UDID.
 public struct TargetIdentity: Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case url
@@ -18,17 +17,12 @@ public struct TargetIdentity: Equatable, Sendable {
     public let pid: pid_t?
     public let bundleHint: String?
     public let udid: String?
-    /// The page a browser identity is meant to be on, when the caller (not the identity
-    /// string) knows it. `BrowserRouting` opens a page in the user's own Chrome and rewrites
-    /// the call to name only the app; without this the CDP backend has no way to tell which
-    /// of the user's tabs is the one that was just opened. Selects a tab, never navigates.
+    /// The page a browser identity is meant to be on, carried in Swift types instead of
+    /// hidden argument keys. Selects a tab, never navigates.
     public private(set) var pageHint: URL?
-    /// The agent passed `headless:true`: the page belongs in the private headless Chromium,
-    /// whatever Chrome the user has open with a debug port.
+    /// Explicit `headless:true`: route to the isolated headless Chromium.
     public private(set) var headless = false
-    /// The DevTools port of the user's own browser that `BrowserRouting` put this page in
-    /// (`AttachedChrome`). Pinned: when that port goes away the call fails instead of moving the
-    /// page to the private headless Chromium, which has none of the user's logins.
+    /// DevTools port of the user's own verified browser (`AttachedChrome`).
     public private(set) var attachedPort: UInt16?
 
     public init(raw: String) {
@@ -61,25 +55,28 @@ public struct TargetIdentity: Equatable, Sendable {
         }
     }
 
-    /// Pull an identity out of a tool-arguments object. `app` is the historical
-    /// field; `target`, `url`, and `udid` are accepted so a URL or simulator
-    /// does not have to be stuffed into `app`.
-    ///
-    /// An explicit app ALWAYS beats `url`. `{app: "Safari", url: …}` means "this page, in
-    /// Safari": the url is where to navigate, not who to drive. The old order (url first)
-    /// turned every such call into a headless-Chromium session, which is how "use
-    /// Safari" kept ending up in Chrome.
+    /// Pull an identity out of a tool-arguments object. Accepts `udid`, `app`, `target`,
+    /// `bundleId`, `pid` (integer or string alias for `app`), `browser`, and `url`.
+    /// Explicit `app`/`pid` ALWAYS beats `url`.
     public static func from(arguments: JSONValue?) -> TargetIdentity? {
         if let udid = arguments?["udid"]?.stringValue, parseUDID(udid) != nil || isHardwareUDID(udid) {
             return TargetIdentity(raw: udid)
         }
         for key in ["app", "target", "bundleId"] {
-            if let value = arguments?[key]?.stringValue, !value.isEmpty {
-                // 2.8.0 spelled a Safari page as `safari:<url>`; keep that working.
+            if let value = arguments?[key]?.stringOrIntValue, !value.isEmpty {
                 if let (browser, _) = splitBrowserPrefix(value) {
                     return TargetIdentity(raw: browser)
                 }
                 return TargetIdentity(raw: value)
+            }
+        }
+        if let pidVal = arguments?["pid"]?.stringOrIntValue, !pidVal.isEmpty {
+            return TargetIdentity(raw: pidVal)
+        }
+        if let browser = arguments?["browser"]?.stringValue, !browser.isEmpty {
+            let lowered = browser.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lowered != "headless" && lowered != "default" && lowered != "system" {
+                return TargetIdentity(raw: browser)
             }
         }
         if let url = arguments?["url"]?.stringValue, parseURL(url) != nil {
@@ -88,7 +85,6 @@ public struct TargetIdentity: Equatable, Sendable {
         return nil
     }
 
-    /// A copy that carries the routing hints read from the call's arguments.
     public func routed(pageHint: URL?, headless: Bool, attachedPort: UInt16? = nil) -> TargetIdentity {
         var copy = self
         copy.pageHint = pageHint
@@ -97,7 +93,6 @@ public struct TargetIdentity: Equatable, Sendable {
         return copy
     }
 
-    /// The page an `app` + `url` (or `safari:<url>`) call wants the browser on.
     public static func pageURL(arguments: JSONValue?) -> URL? {
         for key in ["app", "target"] {
             if let value = arguments?[key]?.stringValue, let (_, url) = splitBrowserPrefix(value) {
@@ -108,8 +103,6 @@ public struct TargetIdentity: Equatable, Sendable {
         return nil
     }
 
-    /// `safari:https://x` → ("com.apple.Safari", https://x). Only for browser prefixes,
-    /// so `myapp:route`-style strings are never misread.
     static func splitBrowserPrefix(_ raw: String) -> (String, URL)? {
         let prefixes = ["safari:": "com.apple.Safari", "chrome:": "com.google.Chrome"]
         for (prefix, bundle) in prefixes where raw.lowercased().hasPrefix(prefix) {
@@ -134,23 +127,17 @@ public struct TargetIdentity: Equatable, Sendable {
         return nil
     }
 
-    /// A physical iPhone/iPad identifier (`00008110-000A1B2C3D4E5F60`: 8 hex, a dash, 16 hex).
-    /// Simulator UDIDs are UUIDs and devices of the A12 era and older are 40 hex, so neither
-    /// of those shapes ever matched this one, and a call naming a current iPhone fell through
-    /// to "Missing required parameter: target" — a dead end that sent agents to other tools.
     public static func isHardwareUDID(_ raw: String) -> Bool {
         let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "-", omittingEmptySubsequences: false)
         guard parts.count == 2, parts[0].count == 8, parts[1].count == 16 else { return false }
         return parts.allSatisfy { $0.unicodeScalars.allSatisfy { CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains($0) } }
     }
 
-    /// What to tell an agent that named a physical device on the macOS server: the device
-    /// transport lives in the iOS server, so the answer is a tool name, not an apology.
     public static func hardwareDeviceGuidance(_ udid: String) -> String {
         "'\(udid)' is a physical iPhone/iPad. The macOS server drives simulators and Mac apps; physical devices go through the iOS server: "
             + "mcp__agentcontroller-ios__scan_ui / tap_element / device_action(s) / get_screenshot with udid:\"\(udid)\". "
-            + "If that server is not connected, build it (`cd <agentcontroller>/iOS && npm ci && npm run build`, or run Scripts/install-claude-autonomy.sh) "
-            + "and say that it needs a session restart; do not ask the user to drive the phone."
+            + "If that server is not connected, build it (`cd <agentcontroller>/iOS && npm ci && npm run build`, or run `agentcontroller install-claude` / `Integrations/claude/install.sh`) "
+            + "and restart the session; do not ask the user to drive the phone."
     }
 
     public static func parseUDID(_ raw: String) -> String? {
@@ -158,7 +145,6 @@ public struct TargetIdentity: Equatable, Sendable {
         if value.lowercased() == "booted" { return "booted" }
         let compact = value.replacingOccurrences(of: "-", with: "")
         let hex = compact.unicodeScalars.allSatisfy { CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains($0) }
-        // Modern simulator UDIDs are 8-4-4-4-12; devices are 40-char hex.
         if hex && (compact.count == 40 || compact.count == 32) { return value }
         return nil
     }
@@ -172,7 +158,8 @@ public struct TargetIdentity: Equatable, Sendable {
 }
 
 public enum AppCatalog: Equatable, Sendable {
-    public static let chromiumBundles: Set<String> = [
+    /// All supported desktop browser bundle identifiers (Chromium, Firefox, and Safari families).
+    public static let browserBundles: Set<String> = [
         "com.google.Chrome",
         "com.google.Chrome.canary",
         "com.google.Chrome.beta",
@@ -227,7 +214,7 @@ public enum AppCatalog: Equatable, Sendable {
     public static func isBrowser(_ identity: TargetIdentity) -> Bool {
         if identity.kind == .url { return identity.isHTTP }
         let hint = identity.bundleHint ?? ""
-        if chromiumBundles.contains(hint) { return true }
+        if browserBundles.contains(hint) { return true }
         return browserNames.contains(hint.lowercased())
     }
 
@@ -240,6 +227,6 @@ public enum AppCatalog: Equatable, Sendable {
     public static func isSafari(_ identity: TargetIdentity) -> Bool {
         let hint = identity.bundleHint ?? ""
         return hint == "com.apple.Safari" || hint == "com.apple.SafariTechnologyPreview"
-            || hint.lowercased() == "safari"
+            || hint.lowercased() == "safari" || hint.lowercased() == "safari technology preview"
     }
 }

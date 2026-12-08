@@ -159,6 +159,22 @@ public actor ElementHandleStore {
         return ids
     }
 
+    /// Returns the owning PID for `id` if the handle is registered and its process is still alive.
+    /// Allows tools receiving only `elementId` to auto-resolve the target app without requiring `app`.
+    public func pid(for id: String) -> pid_t? {
+        guard let entry = handles[id] else { return nil }
+        guard AXElement.isProcessAlive(entry.pid) else {
+            handles = handles.filter { $0.value.pid != entry.pid }
+            return nil
+        }
+        return entry.pid
+    }
+
+    /// Drop all handles belonging to `pid`.
+    public func evict(pid: pid_t) {
+        handles = handles.filter { $0.value.pid != pid }
+    }
+
     /// Resolve a handle id to its element, or nil if unknown, its app is gone, or the ref
     /// no longer points at the control that was registered.
     public func resolve(_ id: String) async -> AXElement? {

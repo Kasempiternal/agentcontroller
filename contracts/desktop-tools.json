@@ -1,0 +1,4294 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "version": "4.0.0",
+  "adr": "docs/adr/ADR-001-v4-contract-and-architecture.md",
+  "summary": {
+    "desktopToolCount": 52,
+    "iosToolCount": 36,
+    "readOnlyCount": 24,
+    "destructiveCount": 3,
+    "macosNativeCount": 52,
+    "windowsNativeCount": 47,
+    "linuxNativeCount": 47,
+    "windowsUnsupported": [
+      "close_tab",
+      "list_tabs",
+      "reset_app_state",
+      "start_recording",
+      "stop_recording"
+    ],
+    "linuxUnsupported": [
+      "close_tab",
+      "list_tabs",
+      "reset_app_state",
+      "start_recording",
+      "stop_recording"
+    ],
+    "removedFromV3": [
+      "describe_screen",
+      "drag_drop"
+    ],
+    "addedInV4": [
+      "close_tab",
+      "list_tabs"
+    ],
+    "navigatingTools": [
+      "assert_not_visible",
+      "assert_value",
+      "assert_visible",
+      "find_elements",
+      "read_all_text",
+      "screenshot_window",
+      "snapshot",
+      "wait_for_element"
+    ]
+  },
+  "annotations": {
+    "readOnlyTools": [
+      "assert_not_visible",
+      "assert_value",
+      "assert_visible",
+      "check_permissions",
+      "find_elements",
+      "get_clipboard",
+      "get_element_attributes",
+      "get_element_tree",
+      "get_focused_element",
+      "get_frontmost_app",
+      "get_menu_structure",
+      "get_window_bounds",
+      "inspect_capabilities",
+      "list_apps",
+      "list_flows",
+      "list_tabs",
+      "list_windows",
+      "read_all_text",
+      "read_text",
+      "screenshot_element",
+      "screenshot_screen",
+      "screenshot_window",
+      "snapshot",
+      "wait_for_element"
+    ],
+    "destructiveTools": [
+      "quit_app",
+      "reset_app_state",
+      "set_clipboard"
+    ]
+  },
+  "tools": [
+    {
+      "name": "activate_app",
+      "category": "App control",
+      "description": "Bring a running application to the foreground. Refused while Focus Guard is enabled.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          }
+        },
+        "required": []
+      },
+      "returns": "{activated, pid}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "assert_not_visible",
+      "category": "Assertions",
+      "description": "Poll until no element matches the selector (non-mutating on WebKit so live elementIds stay valid); returns {passed:true} or isError.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "description": {
+            "type": "string",
+            "description": "Exact description/aria-label match"
+          },
+          "descriptionContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on description"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "identifier": {
+            "type": "string",
+            "description": "Accessibility identifier or DOM id/data-testid"
+          },
+          "includeMenus": {
+            "type": "boolean",
+            "description": "Include menu bar items in app-scoped AX searches",
+            "default": false
+          },
+          "index": {
+            "type": "integer",
+            "description": "0-based index when multiple elements match (default 0)"
+          },
+          "labelContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match across title, description, help, and value"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "pollInterval": {
+            "type": "number",
+            "description": "Poll interval in seconds",
+            "default": 0.5
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "role": {
+            "type": "string",
+            "description": "Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Search scope: 'window' (focused window) or 'app' (all windows). Default 'app'",
+            "enum": [
+              "window",
+              "app"
+            ],
+            "default": "app"
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Seconds to wait for absence before failing",
+            "default": 7
+          },
+          "title": {
+            "type": "string",
+            "description": "Exact title match"
+          },
+          "titleContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on title"
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "value": {
+            "type": "string",
+            "description": "Element value match"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          }
+        },
+        "required": []
+      },
+      "returns": "{passed: true, elapsed, backend?} or isError.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "cdp",
+        "webkit"
+      ]
+    },
+    {
+      "name": "assert_value",
+      "category": "Assertions",
+      "description": "Assert an element's value or state (equals, contains, enabled, focused, checked) within timeout seconds; returns {passed:true} or isError with expected vs actual.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "checked": {
+            "type": "boolean",
+            "description": "Expected checked/toggled state"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "contains": {
+            "type": "string",
+            "description": "Case-insensitive substring expected in value or text"
+          },
+          "description": {
+            "type": "string",
+            "description": "Exact description/aria-label match"
+          },
+          "descriptionContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on description"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "elementId": {
+            "type": "string",
+            "description": "Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted"
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Expected enabled state"
+          },
+          "equals": {
+            "type": "string",
+            "description": "Exact expected value or text"
+          },
+          "focused": {
+            "type": "boolean",
+            "description": "Expected focused state"
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "identifier": {
+            "type": "string",
+            "description": "Accessibility identifier or DOM id/data-testid"
+          },
+          "includeMenus": {
+            "type": "boolean",
+            "description": "Include menu bar items in app-scoped AX searches",
+            "default": false
+          },
+          "index": {
+            "type": "integer",
+            "description": "0-based index when multiple elements match (default 0)"
+          },
+          "labelContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match across title, description, help, and value"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "pollInterval": {
+            "type": "number",
+            "description": "Poll interval in seconds",
+            "default": 0.5
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "role": {
+            "type": "string",
+            "description": "Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Search scope: 'window' (focused window) or 'app' (all windows). Default 'app'",
+            "enum": [
+              "window",
+              "app"
+            ],
+            "default": "app"
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Seconds to poll before failing",
+            "default": 7
+          },
+          "title": {
+            "type": "string",
+            "description": "Exact title match"
+          },
+          "titleContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on title"
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "value": {
+            "type": "string",
+            "description": "Element value match"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          }
+        },
+        "required": []
+      },
+      "returns": "{passed: true, elapsed, actual?, backend?} or isError.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "cdp",
+        "webkit"
+      ]
+    },
+    {
+      "name": "assert_visible",
+      "category": "Assertions",
+      "description": "Poll until an element matching the selector is present; returns {passed:true} or isError on timeout.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "description": {
+            "type": "string",
+            "description": "Exact description/aria-label match"
+          },
+          "descriptionContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on description"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "identifier": {
+            "type": "string",
+            "description": "Accessibility identifier or DOM id/data-testid"
+          },
+          "includeMenus": {
+            "type": "boolean",
+            "description": "Include menu bar items in app-scoped AX searches",
+            "default": false
+          },
+          "index": {
+            "type": "integer",
+            "description": "0-based index when multiple elements match (default 0)"
+          },
+          "labelContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match across title, description, help, and value"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "pollInterval": {
+            "type": "number",
+            "description": "Poll interval in seconds",
+            "default": 0.5
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "role": {
+            "type": "string",
+            "description": "Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Search scope: 'window' (focused window) or 'app' (all windows). Default 'app'",
+            "enum": [
+              "window",
+              "app"
+            ],
+            "default": "app"
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Seconds to poll before failing",
+            "default": 7
+          },
+          "title": {
+            "type": "string",
+            "description": "Exact title match"
+          },
+          "titleContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on title"
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "value": {
+            "type": "string",
+            "description": "Element value match"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          }
+        },
+        "required": []
+      },
+      "returns": "{passed: true, elapsed, backend?, id?, role?, label?} or isError.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "cdp",
+        "webkit"
+      ]
+    },
+    {
+      "name": "check_permissions",
+      "category": "System",
+      "description": "Check OS automation permissions (Accessibility and Screen Recording on macOS; display/capture backends on Linux/Windows).",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": "{allGranted, accessibility, screenRecording, instructions?, ...}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "click",
+      "category": "Input",
+      "description": "Click an element by elementId, selector, or coordinates across AX, WebKit, CDP, Blender, and iOS Simulator. Background-safe by default.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "description": {
+            "type": "string",
+            "description": "Exact description/aria-label match"
+          },
+          "descriptionContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on description"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "elementId": {
+            "type": "string",
+            "description": "Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted"
+          },
+          "foreground": {
+            "type": "boolean",
+            "description": "When true, allow activating the app and using global HID input (refused while Focus Guard is on)",
+            "default": false
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "identifier": {
+            "type": "string",
+            "description": "Accessibility identifier or DOM id/data-testid"
+          },
+          "includeMenus": {
+            "type": "boolean",
+            "description": "Include menu bar items in app-scoped AX searches",
+            "default": false
+          },
+          "index": {
+            "type": "integer",
+            "description": "0-based index when multiple elements match (default 0)"
+          },
+          "labelContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match across title, description, help, and value"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "role": {
+            "type": "string",
+            "description": "Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Search scope: 'window' (focused window) or 'app' (all windows). Default 'window'",
+            "enum": [
+              "window",
+              "app"
+            ],
+            "default": "window"
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Seconds to retry selector lookup before failing",
+            "default": 4
+          },
+          "title": {
+            "type": "string",
+            "description": "Exact title match"
+          },
+          "titleContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on title"
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "value": {
+            "type": "string",
+            "description": "Element value match"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          },
+          "x": {
+            "type": "number",
+            "description": "X coordinate (screen points for AX, viewport CSS pixels for WebKit/CDP)"
+          },
+          "y": {
+            "type": "number",
+            "description": "Y coordinate (screen points for AX, viewport CSS pixels for WebKit/CDP)"
+          }
+        },
+        "required": []
+      },
+      "returns": "{success, method, backend?, ...}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "cdp",
+        "webkit",
+        "blender",
+        "ios-sim"
+      ]
+    },
+    {
+      "name": "close_tab",
+      "category": "Browser tabs",
+      "description": "Close an open browser tab by tabIndex/windowIndex, urlContains, or WebKit profile/page without stealing focus.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser to act on: 'safari', 'chrome', 'webkit', or 'default'"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: page name to close",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: profile name of page to close",
+            "default": "default"
+          },
+          "tabIndex": {
+            "type": "integer",
+            "description": "0-based tab index within the window"
+          },
+          "urlContains": {
+            "type": "string",
+            "description": "Close the matching tab whose URL contains this substring"
+          },
+          "windowIndex": {
+            "type": "integer",
+            "description": "0-based window index (optional)"
+          }
+        },
+        "required": []
+      },
+      "returns": "{closed, count, backend, browser?, url?}.",
+      "platforms": {
+        "macos": true,
+        "windows": false,
+        "linux": false
+      },
+      "backends": [
+        "safari",
+        "cdp",
+        "webkit"
+      ]
+    },
+    {
+      "name": "double_click",
+      "category": "Input",
+      "description": "Double-click an element by elementId, selector, or coordinates across AX, WebKit, and CDP. Background-safe by default.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "description": {
+            "type": "string",
+            "description": "Exact description/aria-label match"
+          },
+          "descriptionContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on description"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "elementId": {
+            "type": "string",
+            "description": "Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted"
+          },
+          "foreground": {
+            "type": "boolean",
+            "description": "When true, allow activating the app and using global HID input (refused while Focus Guard is on)",
+            "default": false
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "identifier": {
+            "type": "string",
+            "description": "Accessibility identifier or DOM id/data-testid"
+          },
+          "includeMenus": {
+            "type": "boolean",
+            "description": "Include menu bar items in app-scoped AX searches",
+            "default": false
+          },
+          "index": {
+            "type": "integer",
+            "description": "0-based index when multiple elements match (default 0)"
+          },
+          "labelContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match across title, description, help, and value"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "role": {
+            "type": "string",
+            "description": "Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Search scope: 'window' (focused window) or 'app' (all windows). Default 'window'",
+            "enum": [
+              "window",
+              "app"
+            ],
+            "default": "window"
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Seconds to retry selector lookup before failing",
+            "default": 4
+          },
+          "title": {
+            "type": "string",
+            "description": "Exact title match"
+          },
+          "titleContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on title"
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "value": {
+            "type": "string",
+            "description": "Element value match"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          },
+          "x": {
+            "type": "number",
+            "description": "X coordinate"
+          },
+          "y": {
+            "type": "number",
+            "description": "Y coordinate"
+          }
+        },
+        "required": []
+      },
+      "returns": "{success, method, backend?, ...}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "cdp",
+        "webkit"
+      ]
+    },
+    {
+      "name": "find_elements",
+      "category": "Inspection",
+      "description": "Find UI elements matching selector criteria and return compact matches with elementId handles.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "description": {
+            "type": "string",
+            "description": "Exact description/aria-label match"
+          },
+          "descriptionContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on description"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "identifier": {
+            "type": "string",
+            "description": "Accessibility identifier or DOM id/data-testid"
+          },
+          "includeMenus": {
+            "type": "boolean",
+            "description": "Include menu bar items in app-scoped AX searches",
+            "default": false
+          },
+          "index": {
+            "type": "integer",
+            "description": "0-based index when multiple elements match (default 0)"
+          },
+          "labelContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match across title, description, help, and value"
+          },
+          "maxResults": {
+            "type": "integer",
+            "description": "Maximum matches to return",
+            "default": 20
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "role": {
+            "type": "string",
+            "description": "Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Search scope: 'window' (focused window) or 'app' (all windows). Default 'app'",
+            "enum": [
+              "window",
+              "app"
+            ],
+            "default": "app"
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "title": {
+            "type": "string",
+            "description": "Exact title match"
+          },
+          "titleContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on title"
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "value": {
+            "type": "string",
+            "description": "Element value match"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          }
+        },
+        "required": []
+      },
+      "returns": "{backend, count, elements: [{id?, role, label, enabled, frame?}]}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "cdp",
+        "webkit"
+      ]
+    },
+    {
+      "name": "get_clipboard",
+      "category": "Clipboard",
+      "description": "Read the system clipboard's plain-text content.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": "{text}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "get_element_attributes",
+      "category": "Inspection",
+      "description": "Return all accessibility attributes of a UI element matched by elementId or selector.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "description": {
+            "type": "string",
+            "description": "Exact description/aria-label match"
+          },
+          "descriptionContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on description"
+          },
+          "elementId": {
+            "type": "string",
+            "description": "Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted"
+          },
+          "identifier": {
+            "type": "string",
+            "description": "Accessibility identifier or DOM id/data-testid"
+          },
+          "includeMenus": {
+            "type": "boolean",
+            "description": "Include menu bar items in app-scoped AX searches",
+            "default": false
+          },
+          "index": {
+            "type": "integer",
+            "description": "0-based index when multiple elements match (default 0)"
+          },
+          "labelContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match across title, description, help, and value"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "role": {
+            "type": "string",
+            "description": "Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Search scope: 'window' (focused window) or 'app' (all windows). Default 'app'",
+            "enum": [
+              "window",
+              "app"
+            ],
+            "default": "app"
+          },
+          "title": {
+            "type": "string",
+            "description": "Exact title match"
+          },
+          "titleContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on title"
+          },
+          "value": {
+            "type": "string",
+            "description": "Element value match"
+          }
+        },
+        "required": []
+      },
+      "returns": "Object mapping attribute names to values for the matched element.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "get_element_tree",
+      "category": "Inspection",
+      "description": "Return a hierarchical accessibility tree for a native application.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "detail": {
+            "type": "string",
+            "description": "'lean' (core attributes) or 'full' (adds description, frame, actions)",
+            "enum": [
+              "lean",
+              "full"
+            ],
+            "default": "lean"
+          },
+          "maxDepth": {
+            "type": "integer",
+            "description": "Maximum tree depth",
+            "default": 5
+          },
+          "maxElements": {
+            "type": "integer",
+            "description": "Maximum nodes to visit",
+            "default": 1000
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "windowIndex": {
+            "type": "integer",
+            "description": "Optional 0-based window index"
+          }
+        },
+        "required": []
+      },
+      "returns": "Hierarchical tree object with role, title, identifier, value, enabled, focused, children.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "get_focused_element",
+      "category": "Inspection",
+      "description": "Return the element currently holding the target application's internal keyboard focus.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          }
+        },
+        "required": []
+      },
+      "returns": "{role, label?, value?, frame?, window?}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "get_frontmost_app",
+      "category": "App control",
+      "description": "Return the currently frontmost (active) application's name, bundle ID, and PID.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": "{name, bundleId, pid}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "get_menu_structure",
+      "category": "Menus",
+      "description": "Return an application's menu bar hierarchy.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "maxDepth": {
+            "type": "integer",
+            "description": "Maximum menu nesting depth",
+            "default": 3
+          },
+          "maxItems": {
+            "type": "integer",
+            "description": "Maximum menu nodes to return",
+            "default": 250
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          }
+        },
+        "required": []
+      },
+      "returns": "Menu hierarchy JSON object.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "get_window_bounds",
+      "category": "Windows",
+      "description": "Get the position and size of an app window, or the viewport size of a WebKit page.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          },
+          "windowIndex": {
+            "type": "integer",
+            "description": "0-based window index",
+            "default": 0
+          }
+        },
+        "required": []
+      },
+      "returns": "{x, y, width, height, viewport?, backend?}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "webkit"
+      ]
+    },
+    {
+      "name": "hide_app",
+      "category": "App control",
+      "description": "Hide all windows of a running application so background QA runs invisibly.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          }
+        },
+        "required": []
+      },
+      "returns": "{hidden, pid}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "inspect_capabilities",
+      "category": "Routing",
+      "description": "Probe a target (bundle ID, app name, PID, URL, browser, or simulator UDID) and return the backend AgentController will select.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "target": {
+            "type": "string",
+            "description": "Alias of app/url/udid"
+          },
+          "udid": {
+            "type": "string",
+            "description": "iOS simulator UDID or 'booted'"
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          }
+        },
+        "required": []
+      },
+      "returns": "{target, backend, fallback, reason, endpoint?, protocol?, pid?, headless, ask?, candidates?}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "launch_app",
+      "category": "App control",
+      "description": "Launch an application by bundleId or executable path. Background-safe by default; set foreground:true to activate on launch.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "arguments": {
+            "type": "array",
+            "description": "Optional command-line arguments",
+            "items": {
+              "type": "string"
+            }
+          },
+          "bundleId": {
+            "type": "string",
+            "description": "Application bundle identifier (e.g. 'com.apple.TextEdit') or desktop ID"
+          },
+          "foreground": {
+            "type": "boolean",
+            "description": "When true, allow activating the app and using global HID input (refused while Focus Guard is on)",
+            "default": false
+          },
+          "path": {
+            "type": "string",
+            "description": "Direct executable or .app path when bundleId is not used"
+          },
+          "paths": {
+            "type": "array",
+            "description": "Optional file or document paths to open with the launched app",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": []
+      },
+      "returns": "{launched, pid, bundleId?, name?, activated}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "list_apps",
+      "category": "App control",
+      "description": "List running applications with their name, bundle ID or executable, and PID.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": "Array of {name, bundleId, pid, isActive, isHidden}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "list_flows",
+      "category": "Flows",
+      "description": "List saved flow names available for run_saved_flow.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": "{flows: [string], count}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "list_tabs",
+      "category": "Browser tabs",
+      "description": "List open browser tabs (Safari, attached Chrome CDP, or off-screen WebKit pages) without activating the browser.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser to inspect: 'safari', 'chrome', 'webkit', or 'default'"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          }
+        },
+        "required": []
+      },
+      "returns": "{backend, browser?, count, tabs: [{windowIndex?, tabIndex?, title, url, active, isAgentWindow?, profile?, page?}]}.",
+      "platforms": {
+        "macos": true,
+        "windows": false,
+        "linux": false
+      },
+      "backends": [
+        "safari",
+        "cdp",
+        "webkit"
+      ]
+    },
+    {
+      "name": "list_windows",
+      "category": "Windows",
+      "description": "List windows for a specific app (or all apps when omitted), labeled with accessibility source and index.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          }
+        },
+        "required": []
+      },
+      "returns": "{count, windows: [{index?, title, app, pid, bounds, minimized?, source?}], note?}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "minimize_window",
+      "category": "Windows",
+      "description": "Minimize an application window.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "windowIndex": {
+            "type": "integer",
+            "description": "0-based window index",
+            "default": 0
+          }
+        },
+        "required": []
+      },
+      "returns": "{success, minimized: true}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "navigate_menu",
+      "category": "Menus",
+      "description": "Click a menu item by path (e.g. ['File', 'Save']) by reading the AX menu tree in the background. Fails on disabled items.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "foreground": {
+            "type": "boolean",
+            "description": "When true, allow activating the app and using global HID input (refused while Focus Guard is on)",
+            "default": false
+          },
+          "menuPath": {
+            "type": "array",
+            "description": "Ordered menu item labels",
+            "items": {
+              "type": "string"
+            }
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          }
+        },
+        "required": [
+          "menuPath"
+        ]
+      },
+      "returns": "{success, path, method}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "open_url",
+      "category": "App control",
+      "description": "Open a URL in the named browser, the user's default browser, headless Chromium, or the off-screen WebKit view (browser:'webkit'). Background-safe by default.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "foreground": {
+            "type": "boolean",
+            "description": "When true, allow activating the app and using global HID input (refused while Focus Guard is on)",
+            "default": false
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          }
+        },
+        "required": [
+          "url"
+        ]
+      },
+      "returns": "{success, url, backend, browser?, window?, viewport?, title?, status?}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "cdp",
+        "webkit",
+        "safari"
+      ]
+    },
+    {
+      "name": "perform_action",
+      "category": "Input",
+      "description": "Perform any native accessibility action exposed by a control (omit action to discover supported actions). Background-safe.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "Platform accessibility action name (e.g. 'AXPress', 'AXIncrement', 'Invoke'). Omit to list supported actions."
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "description": {
+            "type": "string",
+            "description": "Exact description/aria-label match"
+          },
+          "descriptionContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on description"
+          },
+          "elementId": {
+            "type": "string",
+            "description": "Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted"
+          },
+          "identifier": {
+            "type": "string",
+            "description": "Accessibility identifier or DOM id/data-testid"
+          },
+          "includeMenus": {
+            "type": "boolean",
+            "description": "Include menu bar items in app-scoped AX searches",
+            "default": false
+          },
+          "index": {
+            "type": "integer",
+            "description": "0-based index when multiple elements match (default 0)"
+          },
+          "labelContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match across title, description, help, and value"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "role": {
+            "type": "string",
+            "description": "Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Search scope: 'window' (focused window) or 'app' (all windows). Default 'window'",
+            "enum": [
+              "window",
+              "app"
+            ],
+            "default": "window"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Seconds to retry selector lookup before failing",
+            "default": 4
+          },
+          "title": {
+            "type": "string",
+            "description": "Exact title match"
+          },
+          "titleContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on title"
+          },
+          "value": {
+            "type": "string",
+            "description": "Element value match"
+          }
+        },
+        "required": []
+      },
+      "returns": "Discovery: {role, subrole?, value?, actions: [{name, description}]}; Execution: {success, action, method}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "quit_app",
+      "category": "App control",
+      "description": "Quit a running application cleanly, or forcefully when force:true.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Force-terminate if graceful quit is refused",
+            "default": false
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          }
+        },
+        "required": []
+      },
+      "returns": "{quit, pid, forced?}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "read_all_text",
+      "category": "Text extraction",
+      "description": "Read visible text from an app window or web page with a unified {text, items, count, backend} payload.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "maxResults": {
+            "type": "integer",
+            "description": "Maximum text items to collect",
+            "default": 200
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "role": {
+            "type": "string",
+            "description": "Native AX/UIA role filter (default 'AXStaticText' on macOS)"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Search scope: 'window' (focused window) or 'app' (all windows). Default 'app'",
+            "enum": [
+              "window",
+              "app"
+            ],
+            "default": "app"
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          },
+          "windowIndex": {
+            "type": "integer",
+            "description": "Optional 0-based window index for native targets"
+          }
+        },
+        "required": []
+      },
+      "returns": "{text, items, count, backend}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "cdp",
+        "webkit"
+      ]
+    },
+    {
+      "name": "read_text",
+      "category": "Text extraction",
+      "description": "Read the text or value of a single element matched by elementId or selector across AX, WebKit, and CDP.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "description": {
+            "type": "string",
+            "description": "Exact description/aria-label match"
+          },
+          "descriptionContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on description"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "elementId": {
+            "type": "string",
+            "description": "Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted"
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "identifier": {
+            "type": "string",
+            "description": "Accessibility identifier or DOM id/data-testid"
+          },
+          "includeMenus": {
+            "type": "boolean",
+            "description": "Include menu bar items in app-scoped AX searches",
+            "default": false
+          },
+          "index": {
+            "type": "integer",
+            "description": "0-based index when multiple elements match (default 0)"
+          },
+          "labelContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match across title, description, help, and value"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "role": {
+            "type": "string",
+            "description": "Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Search scope: 'window' (focused window) or 'app' (all windows). Default 'app'",
+            "enum": [
+              "window",
+              "app"
+            ],
+            "default": "app"
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "title": {
+            "type": "string",
+            "description": "Exact title match"
+          },
+          "titleContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on title"
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "value": {
+            "type": "string",
+            "description": "Element value match"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          }
+        },
+        "required": []
+      },
+      "returns": "{text, backend}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "cdp",
+        "webkit"
+      ]
+    },
+    {
+      "name": "reset_app_state",
+      "category": "App control",
+      "description": "Quit an app and wait for exit; when wipeData:true on a sandboxed macOS app, delete its Data container.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "wipeData": {
+            "type": "boolean",
+            "description": "Destructive: delete the app's sandbox Data container after quitting",
+            "default": false
+          }
+        },
+        "required": []
+      },
+      "returns": "{quit, wiped, containerPath?}.",
+      "platforms": {
+        "macos": true,
+        "windows": false,
+        "linux": false
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "restore_window",
+      "category": "Windows",
+      "description": "Restore a minimized application window.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "windowIndex": {
+            "type": "integer",
+            "description": "0-based window index",
+            "default": 0
+          }
+        },
+        "required": []
+      },
+      "returns": "{success, minimized: false}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "right_click",
+      "category": "Input",
+      "description": "Right-click (context menu) an element by elementId, selector, or coordinates. Background-safe by default.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "description": {
+            "type": "string",
+            "description": "Exact description/aria-label match"
+          },
+          "descriptionContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on description"
+          },
+          "elementId": {
+            "type": "string",
+            "description": "Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted"
+          },
+          "foreground": {
+            "type": "boolean",
+            "description": "When true, allow activating the app and using global HID input (refused while Focus Guard is on)",
+            "default": false
+          },
+          "identifier": {
+            "type": "string",
+            "description": "Accessibility identifier or DOM id/data-testid"
+          },
+          "includeMenus": {
+            "type": "boolean",
+            "description": "Include menu bar items in app-scoped AX searches",
+            "default": false
+          },
+          "index": {
+            "type": "integer",
+            "description": "0-based index when multiple elements match (default 0)"
+          },
+          "labelContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match across title, description, help, and value"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "role": {
+            "type": "string",
+            "description": "Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Search scope: 'window' (focused window) or 'app' (all windows). Default 'window'",
+            "enum": [
+              "window",
+              "app"
+            ],
+            "default": "window"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Seconds to retry selector lookup before failing",
+            "default": 4
+          },
+          "title": {
+            "type": "string",
+            "description": "Exact title match"
+          },
+          "titleContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on title"
+          },
+          "value": {
+            "type": "string",
+            "description": "Element value match"
+          },
+          "x": {
+            "type": "number",
+            "description": "X coordinate"
+          },
+          "y": {
+            "type": "number",
+            "description": "Y coordinate"
+          }
+        },
+        "required": []
+      },
+      "returns": "{success, method, ...}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "run_app_code",
+      "category": "Routing",
+      "description": "Execute JavaScript on a WebKit/CDP page (supports return and top-level await, full error stacks, output caps, per-origin consent) or Python (bpy) in Blender.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "code": {
+            "type": "string",
+            "description": "JavaScript (WebKit/CDP) or Python (Blender) snippet to execute"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "consent": {
+            "type": "boolean",
+            "description": "Grant execution consent for this backend/origin (persisted per origin)",
+            "default": false
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "maxOutputBytes": {
+            "type": "integer",
+            "description": "Maximum serialized result bytes before truncation",
+            "default": 32768
+          },
+          "outputPath": {
+            "type": "string",
+            "description": "Optional file path to write large result payloads to disk"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "target": {
+            "type": "string",
+            "description": "Alias of app/url"
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          }
+        },
+        "required": [
+          "code"
+        ]
+      },
+      "returns": "{backend, result, truncated?, path?}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "cdp",
+        "webkit",
+        "blender"
+      ]
+    },
+    {
+      "name": "run_saved_flow",
+      "category": "Flows",
+      "description": "Load a saved flow by name and execute it through run_steps.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Saved flow name"
+          },
+          "stopOnError": {
+            "type": "boolean",
+            "description": "Abort at the first failing step",
+            "default": true
+          },
+          "includeNestedMedia": {
+            "type": "boolean",
+            "description": "Keep nested base64 media payloads in step results",
+            "default": false
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "returns": "{ran, failedAt?, results}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "run_steps",
+      "category": "Flows",
+      "description": "Run an ordered list of {tool, args} steps in one call with response-size budgeting.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "steps": {
+            "type": "array",
+            "description": "Ordered step objects: {tool, args}",
+            "items": {
+              "type": "object",
+              "properties": {
+                "tool": {
+                  "type": "string",
+                  "description": "Tool name"
+                },
+                "args": {
+                  "type": "object",
+                  "description": "Tool arguments"
+                }
+              },
+              "required": [
+                "tool"
+              ]
+            }
+          },
+          "stopOnError": {
+            "type": "boolean",
+            "description": "Abort at the first failing step",
+            "default": true
+          },
+          "includeNestedMedia": {
+            "type": "boolean",
+            "description": "Keep nested base64 media payloads in step results",
+            "default": false
+          }
+        },
+        "required": [
+          "steps"
+        ]
+      },
+      "returns": "{ran, failedAt?, results: [{tool, isError, result, notices?}]}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "save_flow",
+      "category": "Flows",
+      "description": "Persist a named flow ({tool, args} step list) to disk for replay via run_saved_flow.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Flow name"
+          },
+          "steps": {
+            "type": "array",
+            "description": "Ordered step objects: {tool, args}",
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "required": [
+          "name",
+          "steps"
+        ]
+      },
+      "returns": "{saved: true, name, steps}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "screenshot_element",
+      "category": "Screenshots & video",
+      "description": "Capture a screenshot cropped to a UI element matched by elementId or selector. Supports outputPath.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "description": {
+            "type": "string",
+            "description": "Exact description/aria-label match"
+          },
+          "descriptionContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on description"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "elementId": {
+            "type": "string",
+            "description": "Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted"
+          },
+          "format": {
+            "type": "string",
+            "description": "Image encoding format",
+            "enum": [
+              "jpeg",
+              "png"
+            ],
+            "default": "jpeg"
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "identifier": {
+            "type": "string",
+            "description": "Accessibility identifier or DOM id/data-testid"
+          },
+          "includeMenus": {
+            "type": "boolean",
+            "description": "Include menu bar items in app-scoped AX searches",
+            "default": false
+          },
+          "index": {
+            "type": "integer",
+            "description": "0-based index when multiple elements match (default 0)"
+          },
+          "labelContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match across title, description, help, and value"
+          },
+          "maxLongestSide": {
+            "type": "integer",
+            "description": "Cap the longest image side in pixels preserving aspect ratio",
+            "default": 1280
+          },
+          "outputPath": {
+            "type": "string",
+            "description": "Optional file path to write the image to disk and return metadata instead of inline base64"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "quality": {
+            "type": "number",
+            "description": "JPEG quality 0.0-1.0 (ignored for PNG)",
+            "default": 0.75
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "role": {
+            "type": "string",
+            "description": "Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Search scope: 'window' (focused window) or 'app' (all windows). Default 'app'",
+            "enum": [
+              "window",
+              "app"
+            ],
+            "default": "app"
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "title": {
+            "type": "string",
+            "description": "Exact title match"
+          },
+          "titleContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on title"
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "value": {
+            "type": "string",
+            "description": "Element value match"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          }
+        },
+        "required": []
+      },
+      "returns": "Image content block (or {path, width, height, bytes, format, backend?} when outputPath is set).",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "cdp",
+        "webkit"
+      ]
+    },
+    {
+      "name": "screenshot_screen",
+      "category": "Screenshots & video",
+      "description": "Capture a screenshot of an entire display. Supports outputPath.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "format": {
+            "type": "string",
+            "description": "Image encoding format",
+            "enum": [
+              "jpeg",
+              "png"
+            ],
+            "default": "jpeg"
+          },
+          "maxLongestSide": {
+            "type": "integer",
+            "description": "Cap the longest image side in pixels preserving aspect ratio",
+            "default": 1280
+          },
+          "outputPath": {
+            "type": "string",
+            "description": "Optional file path to write the image to disk and return metadata instead of inline base64"
+          },
+          "quality": {
+            "type": "number",
+            "description": "JPEG quality 0.0-1.0 (ignored for PNG)",
+            "default": 0.75
+          },
+          "screenIndex": {
+            "type": "integer",
+            "description": "0-based display index (0 = main display)",
+            "default": 0
+          }
+        },
+        "required": []
+      },
+      "returns": "Image content block (or {path, width, height, bytes, format} when outputPath is set).",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "cdp"
+      ]
+    },
+    {
+      "name": "screenshot_window",
+      "category": "Screenshots & video",
+      "description": "Capture a window or web page screenshot in the background (JPEG by default). Supports fullPage:true on WebKit/CDP and outputPath for zero-base64 file output.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "format": {
+            "type": "string",
+            "description": "Image encoding format",
+            "enum": [
+              "jpeg",
+              "png"
+            ],
+            "default": "jpeg"
+          },
+          "fullPage": {
+            "type": "boolean",
+            "description": "WebKit/CDP: capture the entire scrollable page height instead of only the viewport",
+            "default": false
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "maxLongestSide": {
+            "type": "integer",
+            "description": "Cap the longest image side in pixels preserving aspect ratio",
+            "default": 1280
+          },
+          "outputPath": {
+            "type": "string",
+            "description": "Optional file path to write the image to disk and return metadata instead of inline base64"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "quality": {
+            "type": "number",
+            "description": "JPEG quality 0.0-1.0 (ignored for PNG)",
+            "default": 0.75
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          },
+          "windowIndex": {
+            "type": "integer",
+            "description": "0-based AX window index"
+          },
+          "windowTitle": {
+            "type": "string",
+            "description": "Specific window title to capture"
+          }
+        },
+        "required": []
+      },
+      "returns": "Image content block (or {path, width, height, bytes, format, backend?} when outputPath is set).",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "cdp",
+        "webkit"
+      ]
+    },
+    {
+      "name": "scroll",
+      "category": "Input",
+      "description": "Scroll vertically or horizontally (accepts float deltas; negative deltaY scrolls down) at coordinates, on a matched element, or on a WebKit/CDP page. Background-safe by default.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "deltaX": {
+            "type": "number",
+            "description": "Horizontal scroll amount",
+            "default": 0
+          },
+          "deltaY": {
+            "type": "number",
+            "description": "Vertical scroll amount (negative = down, positive = up)"
+          },
+          "description": {
+            "type": "string",
+            "description": "Exact description/aria-label match"
+          },
+          "descriptionContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on description"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "elementId": {
+            "type": "string",
+            "description": "Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted"
+          },
+          "foreground": {
+            "type": "boolean",
+            "description": "When true, allow activating the app and using global HID input (refused while Focus Guard is on)",
+            "default": false
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "identifier": {
+            "type": "string",
+            "description": "Accessibility identifier or DOM id/data-testid"
+          },
+          "includeMenus": {
+            "type": "boolean",
+            "description": "Include menu bar items in app-scoped AX searches",
+            "default": false
+          },
+          "index": {
+            "type": "integer",
+            "description": "0-based index when multiple elements match (default 0)"
+          },
+          "labelContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match across title, description, help, and value"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "role": {
+            "type": "string",
+            "description": "Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')"
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "title": {
+            "type": "string",
+            "description": "Exact title match"
+          },
+          "titleContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on title"
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "value": {
+            "type": "string",
+            "description": "Element value match"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          },
+          "x": {
+            "type": "number",
+            "description": "X coordinate (required for coordinate-based native AX scroll; optional on web/selector scroll)"
+          },
+          "y": {
+            "type": "number",
+            "description": "Y coordinate (required for coordinate-based native AX scroll; optional on web/selector scroll)"
+          }
+        },
+        "required": [
+          "deltaY"
+        ]
+      },
+      "returns": "{success, method?, scrollX?, scrollY?, backend?}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "cdp",
+        "webkit"
+      ]
+    },
+    {
+      "name": "scroll_until_visible",
+      "category": "Input",
+      "description": "Scroll until a matching element becomes visible within the window or timeout expires. Errors if never visible.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "description": {
+            "type": "string",
+            "description": "Exact description/aria-label match"
+          },
+          "descriptionContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on description"
+          },
+          "direction": {
+            "type": "string",
+            "description": "Scroll direction",
+            "enum": [
+              "down",
+              "up"
+            ],
+            "default": "down"
+          },
+          "foreground": {
+            "type": "boolean",
+            "description": "When true, allow activating the app and using global HID input (refused while Focus Guard is on)",
+            "default": false
+          },
+          "identifier": {
+            "type": "string",
+            "description": "Accessibility identifier or DOM id/data-testid"
+          },
+          "includeMenus": {
+            "type": "boolean",
+            "description": "Include menu bar items in app-scoped AX searches",
+            "default": false
+          },
+          "index": {
+            "type": "integer",
+            "description": "0-based index when multiple elements match (default 0)"
+          },
+          "labelContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match across title, description, help, and value"
+          },
+          "maxScrolls": {
+            "type": "integer",
+            "description": "Maximum scroll iterations",
+            "default": 20
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "role": {
+            "type": "string",
+            "description": "Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Search scope: 'window' (focused window) or 'app' (all windows). Default 'window'",
+            "enum": [
+              "window",
+              "app"
+            ],
+            "default": "window"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Overall timeout in seconds",
+            "default": 20
+          },
+          "title": {
+            "type": "string",
+            "description": "Exact title match"
+          },
+          "titleContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on title"
+          },
+          "value": {
+            "type": "string",
+            "description": "Element value match"
+          }
+        },
+        "required": []
+      },
+      "returns": "{success, scrolls, frame?}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "send_shortcut",
+      "category": "Input",
+      "description": "Send a keyboard shortcut chord to the target application or WebKit page. Background-safe by default.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "foreground": {
+            "type": "boolean",
+            "description": "When true, allow activating the app and using global HID input (refused while Focus Guard is on)",
+            "default": false
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "key": {
+            "type": "string",
+            "description": "Key name (e.g. 's', 'return', 'escape', 'tab', 'f5')"
+          },
+          "modifiers": {
+            "type": "array",
+            "description": "Modifier keys: 'cmd', 'shift', 'opt'/'alt', 'ctrl'",
+            "items": {
+              "type": "string"
+            }
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          }
+        },
+        "required": [
+          "key"
+        ]
+      },
+      "returns": "{success, method}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "webkit"
+      ]
+    },
+    {
+      "name": "set_clipboard",
+      "category": "Clipboard",
+      "description": "Replace the system clipboard's plain-text content (overwrites shared user clipboard).",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "Plain text to place on the clipboard"
+          }
+        },
+        "required": [
+          "text"
+        ]
+      },
+      "returns": "{success: true}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "set_window_bounds",
+      "category": "Windows",
+      "description": "Move (x+y) and/or resize (width+height) an app window or WebKit viewport. Rejects partial single-axis updates on native windows.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "Window or viewport height (must pair with width on native AX)"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "width": {
+            "type": "number",
+            "description": "Window or viewport width (must pair with height on native AX)"
+          },
+          "windowIndex": {
+            "type": "integer",
+            "description": "0-based window index",
+            "default": 0
+          },
+          "x": {
+            "type": "number",
+            "description": "Window X position (must pair with y)"
+          },
+          "y": {
+            "type": "number",
+            "description": "Window Y position (must pair with x)"
+          }
+        },
+        "required": []
+      },
+      "returns": "{success, bounds?, viewport?, backend?}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "webkit"
+      ]
+    },
+    {
+      "name": "snapshot",
+      "category": "Snapshot",
+      "description": "Capture a compact list of UI elements with stable elementId handles (e1, e2, ...). Auto-routes across WebKit, CDP, Blender, iOS Simulator, and native accessibility.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "maxDepth": {
+            "type": "integer",
+            "description": "Maximum tree depth to walk",
+            "default": 12
+          },
+          "maxElements": {
+            "type": "integer",
+            "description": "Maximum elements to return",
+            "default": 300
+          },
+          "mode": {
+            "type": "string",
+            "description": "'interactive' (controls only) or 'all' (every element)",
+            "enum": [
+              "interactive",
+              "all"
+            ],
+            "default": "interactive"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          },
+          "windowIndex": {
+            "type": "integer",
+            "description": "Optional 0-based window index for native targets"
+          }
+        },
+        "required": []
+      },
+      "returns": "{backend, mode, count, root?, url?, title?, elements: [{id, role, label, enabled, frame?}], truncated?}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "cdp",
+        "webkit",
+        "blender",
+        "ios-sim"
+      ]
+    },
+    {
+      "name": "start_recording",
+      "category": "Screenshots & video",
+      "description": "Start recording a window to an H.264 .mov file in the background (macOS 15+).",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "maxSeconds": {
+            "type": "number",
+            "description": "Automatic stop limit in seconds (default 600, max 3600)",
+            "default": 600
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "windowTitle": {
+            "type": "string",
+            "description": "Specific window title to record"
+          }
+        },
+        "required": []
+      },
+      "returns": "{recording: true, path, maxSeconds}.",
+      "platforms": {
+        "macos": true,
+        "windows": false,
+        "linux": false
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "stop_recording",
+      "category": "Screenshots & video",
+      "description": "Stop the active window recording and finalize the .mov file (macOS 15+).",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": "{path, seconds}.",
+      "platforms": {
+        "macos": true,
+        "windows": false,
+        "linux": false
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "swipe",
+      "category": "Input",
+      "description": "Drag or swipe gesture from (startX, startY) to (endX, endY). Replaces legacy drag_drop. Background-safe by default.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "duration": {
+            "type": "number",
+            "description": "Gesture duration in seconds (0-5)",
+            "default": 0.3
+          },
+          "endX": {
+            "type": "number",
+            "description": "End X coordinate"
+          },
+          "endY": {
+            "type": "number",
+            "description": "End Y coordinate"
+          },
+          "foreground": {
+            "type": "boolean",
+            "description": "When true, allow activating the app and using global HID input (refused while Focus Guard is on)",
+            "default": false
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "startX": {
+            "type": "number",
+            "description": "Start X coordinate"
+          },
+          "startY": {
+            "type": "number",
+            "description": "Start Y coordinate"
+          }
+        },
+        "required": [
+          "startX",
+          "startY",
+          "endX",
+          "endY"
+        ]
+      },
+      "returns": "{success, method}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "type_text",
+      "category": "Input",
+      "description": "Type or set text into a target element (by elementId or selector) or focused input across AX, WebKit, CDP, and iOS Simulator. Replaces by default; pass append:true to keep existing content.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "append": {
+            "type": "boolean",
+            "description": "Keep existing field content and append instead of replacing",
+            "default": false
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "description": {
+            "type": "string",
+            "description": "Exact description/aria-label match"
+          },
+          "descriptionContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on description"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "elementId": {
+            "type": "string",
+            "description": "Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted"
+          },
+          "foreground": {
+            "type": "boolean",
+            "description": "When true, allow activating the app and using global HID input (refused while Focus Guard is on)",
+            "default": false
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "identifier": {
+            "type": "string",
+            "description": "Accessibility identifier or DOM id/data-testid"
+          },
+          "includeMenus": {
+            "type": "boolean",
+            "description": "Include menu bar items in app-scoped AX searches",
+            "default": false
+          },
+          "index": {
+            "type": "integer",
+            "description": "0-based index when multiple elements match (default 0)"
+          },
+          "labelContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match across title, description, help, and value"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "role": {
+            "type": "string",
+            "description": "Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Search scope: 'window' (focused window) or 'app' (all windows). Default 'window'",
+            "enum": [
+              "window",
+              "app"
+            ],
+            "default": "window"
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "text": {
+            "type": "string",
+            "description": "Text to enter"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Seconds to retry selector lookup before failing",
+            "default": 4
+          },
+          "title": {
+            "type": "string",
+            "description": "Exact title match"
+          },
+          "titleContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on title"
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "value": {
+            "type": "string",
+            "description": "Element value match"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          }
+        },
+        "required": [
+          "text"
+        ]
+      },
+      "returns": "{success, method, typed?, verified?, backend?}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "cdp",
+        "webkit",
+        "ios-sim"
+      ]
+    },
+    {
+      "name": "unhide_app",
+      "category": "App control",
+      "description": "Unhide a hidden application's windows without activating it or stealing focus.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          }
+        },
+        "required": []
+      },
+      "returns": "{hidden, pid}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax"
+      ]
+    },
+    {
+      "name": "wait_for_element",
+      "category": "Inspection",
+      "description": "Poll until a UI element matching the selector appears or timeout expires. Returns {found, elapsed, id?, role?, label?}.",
+      "annotations": {
+        "openWorldHint": false,
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "allowFile": {
+            "type": "boolean",
+            "description": "WebKit only: allow loading file: or data: URLs for this call",
+            "default": false
+          },
+          "app": {
+            "type": "string",
+            "description": "Target bundle ID, app name, PID string, URL, or simulator UDID"
+          },
+          "browser": {
+            "type": "string",
+            "description": "Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default'"
+          },
+          "colorScheme": {
+            "type": "string",
+            "description": "WebKit only: prefers-color-scheme",
+            "enum": [
+              "light",
+              "dark",
+              "system"
+            ],
+            "default": "light"
+          },
+          "description": {
+            "type": "string",
+            "description": "Exact description/aria-label match"
+          },
+          "descriptionContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on description"
+          },
+          "deviceScaleFactor": {
+            "type": "number",
+            "description": "WebKit only: device pixel ratio (0.5-5)",
+            "default": 2
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "When true with a URL, run in an isolated headless Chromium instead of the user's browser",
+            "default": false
+          },
+          "height": {
+            "type": "number",
+            "description": "WebKit only: viewport height in CSS pixels (1-8000)"
+          },
+          "identifier": {
+            "type": "string",
+            "description": "Accessibility identifier or DOM id/data-testid"
+          },
+          "includeMenus": {
+            "type": "boolean",
+            "description": "Include menu bar items in app-scoped AX searches",
+            "default": false
+          },
+          "index": {
+            "type": "integer",
+            "description": "0-based index when multiple elements match (default 0)"
+          },
+          "labelContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match across title, description, help, and value"
+          },
+          "page": {
+            "type": "string",
+            "description": "WebKit only: named page within the profile",
+            "default": "main"
+          },
+          "pid": {
+            "type": "integer",
+            "description": "Numeric process ID alias for app"
+          },
+          "pollInterval": {
+            "type": "number",
+            "description": "Poll interval in seconds",
+            "default": 0.5
+          },
+          "profile": {
+            "type": "string",
+            "description": "WebKit only: persistent cookie/storage profile name",
+            "default": "default"
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "WebKit only: force reload even when already on the URL",
+            "default": false
+          },
+          "role": {
+            "type": "string",
+            "description": "Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Search scope: 'window' (focused window) or 'app' (all windows). Default 'app'",
+            "enum": [
+              "window",
+              "app"
+            ],
+            "default": "app"
+          },
+          "settleMs": {
+            "type": "number",
+            "description": "WebKit only: extra milliseconds to wait after load",
+            "default": 300
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Timeout in seconds",
+            "default": 10
+          },
+          "title": {
+            "type": "string",
+            "description": "Exact title match"
+          },
+          "titleContains": {
+            "type": "string",
+            "description": "Case-insensitive substring match on title"
+          },
+          "url": {
+            "type": "string",
+            "description": "Web page URL (routes to browser/CDP/WebKit)"
+          },
+          "value": {
+            "type": "string",
+            "description": "Element value match"
+          },
+          "width": {
+            "type": "number",
+            "description": "WebKit only: viewport width in CSS pixels (1-8000)"
+          }
+        },
+        "required": []
+      },
+      "returns": "{found, elapsed, backend?, id?, role?, label?, message?}.",
+      "platforms": {
+        "macos": true,
+        "windows": true,
+        "linux": true
+      },
+      "backends": [
+        "ax",
+        "cdp",
+        "webkit"
+      ]
+    }
+  ]
+}

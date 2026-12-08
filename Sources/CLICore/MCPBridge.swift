@@ -1,22 +1,8 @@
+import CoreJSON
 import Foundation
 
-/// `agentcontroller mcp`: the stdio transport an MCP client launches, relaying newline-delimited
+/// `agentcontroller mcp`: the sole stdio MCP transport, relaying newline-delimited
 /// JSON-RPC to the running app's loopback endpoint.
-///
-/// This replaces the bash bridge on the hot path. That script forks about fifteen processes per
-/// request (grep, sed, head, cat, curl, subshells) — measured ~40ms a call against ~1ms for the
-/// request itself — and every tool in a `run_steps`-free session pays it. One long-lived process
-/// holding a connection-capable URLSession does the same relay in-process.
-///
-/// Contract, in the order a client meets it:
-///   * stdin is read continuously and never blocked on a slow call, so a `ping` or a
-///     `notifications/cancelled` is relayed while `tools/call`s are still running;
-///   * at most `maxInFlight` `tools/call`s run at once, the rest queue (see `BoundedDispatcher`);
-///   * stdout carries whole lines only, written by one serial writer;
-///   * a request that cannot be delivered is answered with an error under its own id, so the
-///     client does not wait out its timeout; a notification is never answered;
-///   * each request has a hard 180s deadline, and a request the client abandons is cancelled on
-///     the server by `notifications/cancelled` (relayed untouched) or by the dropped connection.
 public final class MCPBridge: @unchecked Sendable {
     public static let maxInFlight = 8
     public static let requestDeadline: TimeInterval = 180
@@ -34,10 +20,6 @@ public final class MCPBridge: @unchecked Sendable {
     private var signalSources: [DispatchSourceSignal] = []
 
     private let relaunchWait: TimeInterval
-
-    /// Names this process to the server. Every client numbers its JSON-RPC ids from 0, so the
-    /// server keys in-flight requests by (client, id); a pid alone is reused across restarts and
-    /// a stale cancel could hit the wrong call, so a random suffix rides along.
     private let clientID = "cli-\(getpid())-\(UUID().uuidString.lowercased().prefix(8))"
 
     public convenience init() {
@@ -46,7 +28,6 @@ public final class MCPBridge: @unchecked Sendable {
                   output: StdoutWriter(), launcher: launcher, relaunchWait: MCPBridge.relaunchWait)
     }
 
-    /// `output` is the stdout writer in production; tests substitute a collector.
     init(cache: EndpointCache, output: LineOutput, listener: ListenerCheck = ListenerCheck(),
          launcher: AppLaunching = NoLauncher(), relaunchWait: TimeInterval = 0) {
         self.cache = cache
@@ -54,27 +35,13 @@ public final class MCPBridge: @unchecked Sendable {
         self.listener = listener
         self.launcher = launcher
         self.relaunchWait = relaunchWait
-
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = Self.requestDeadline
-        // The per-request timeout restarts whenever bytes move; this one does not. It is the
-        // real wall-clock ceiling.
-        config.timeoutIntervalForResource = Self.requestDeadline
-        config.httpMaximumConnectionsPerHost = Self.maxInFlight * 2
-        // Loopback traffic must never be routed through a system proxy.
-        config.connectionProxyDictionary = [:]
-        config.waitsForConnectivity = false
-        config.urlCache = nil
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        self.session = URLSession(configuration: config)
+        self.session = LoopbackClient.makeSession(
+            maxConnectionsPerHost: Self.maxInFlight * 2,
+            timeout: Self.requestDeadline
+        )
     }
 
-    /// Runs until stdin closes and every accepted request has been answered, or a termination
-    /// signal arrives. Does not return.
     public func run() -> Never {
-        // A client that closes our stdout must not kill us with SIGPIPE mid-write; the write
-        // error path exits instead.
         signal(SIGPIPE, SIG_IGN)
         signalSources = [SIGTERM, SIGINT].map { number -> DispatchSourceSignal in
             signal(number, SIG_IGN)
@@ -84,21 +51,18 @@ public final class MCPBridge: @unchecked Sendable {
             return source
         }
         readStdin()
-        // Stdin closed: the client may still be waiting on replies to requests it already
-        // sent, so let each one finish and reach stdout before exiting.
         inFlight.wait()
-        output.flush()
+        output.flush(timeout: 2.0)
         exit(0)
     }
 
-    /// Blocks until every accepted request has been answered, or `timeout` passes (returns false).
     func waitUntilIdle(timeout: TimeInterval) -> Bool {
         inFlight.wait(timeout: .now() + timeout) == .success
     }
 
     private func shutDown() -> Never {
         session.invalidateAndCancel()
-        output.flush()
+        output.cancelAndFlush(timeout: 0.5)
         exit(0)
     }
 
@@ -117,12 +81,9 @@ public final class MCPBridge: @unchecked Sendable {
         if let tail = framer.finish() { accept(tail) }
     }
 
-    /// Hands one line to the relay. Returns immediately; the reply, if one is owed, goes to `output`.
     func accept(_ line: Data) {
         inFlight.enter()
         dispatcher.submit(gated: MCPLine.mayBeToolCall(line)) { [self] done in
-            // Off the reader thread: resolving the endpoint can block (startup wait) and the
-            // reader must keep draining stdin.
             work.async { [self] in
                 forward(line) {
                     done()
@@ -136,9 +97,13 @@ public final class MCPBridge: @unchecked Sendable {
         let endpoint: Endpoint
         do {
             endpoint = try cache.resolve()
+        } catch is EndpointCache.StartupTimedOut {
+            // Startup wait already launched the app and waited the full startup window;
+            // do not stack a second relaunch wait on top of it.
+            fail(line, Self.notRunningMessage)
+            completion()
+            return
         } catch {
-            // No files at all. At startup the cache already started the app and waited; later
-            // in a session (the app quit and removed its files) this is the first sign of it.
             relaunchAndResend(line, completion: completion)
             return
         }
@@ -146,13 +111,7 @@ public final class MCPBridge: @unchecked Sendable {
     }
 
     private func send(_ line: Data, to endpoint: Endpoint, retried: Bool, recovered: Bool, completion: @escaping () -> Void) {
-        // The endpoint is cached, and the port it names is free for any account on the Mac
-        // to take once the app restarts or its listener dies. Whatever holds it would get
-        // the bearer token and every tool call (typed text, scripts), and could answer in
-        // the app's name — so nothing goes to a listener that is not running as this user.
-        guard listener.isOurs(endpoint.port) else {
-            // Nothing was delivered: as with a refused connection, the files may name the
-            // app's new endpoint.
+        guard listener.isOurs(endpoint) else {
             if !retried, let fresh = cache.refresh(replacing: endpoint) {
                 send(line, to: fresh, retried: true, recovered: recovered, completion: completion)
                 return
@@ -166,21 +125,18 @@ public final class MCPBridge: @unchecked Sendable {
             return
         }
 
-        var request = URLRequest(url: endpoint.url)
-        request.httpMethod = "POST"
-        request.httpBody = line
-        request.timeoutInterval = Self.requestDeadline
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
-        request.setValue(clientID, forHTTPHeaderField: "X-AC-Client")
+        let request = LoopbackClient.makeRequest(
+            endpoint: endpoint,
+            body: line,
+            clientID: clientID,
+            timeout: Self.requestDeadline
+        )
 
         session.dataTask(with: request) { [self] data, response, error in
             if let error {
                 let code = (error as? URLError)?.code
                 switch code {
                 case .cannotConnectToHost, .cannotFindHost:
-                    // Refused means nothing was delivered, so a retry cannot repeat a click.
-                    // The app likely restarted on a new port; the files say.
                     if !retried, let fresh = cache.refresh(replacing: endpoint) {
                         send(line, to: fresh, retried: true, recovered: recovered, completion: completion)
                         return
@@ -195,10 +151,14 @@ public final class MCPBridge: @unchecked Sendable {
                 case .cancelled:
                     break
                 default:
-                    // Includes a connection lost mid-call. Not retried: the server may have
-                    // already acted on the request.
                     fail(line, "AgentController connection failed: \(error.localizedDescription)")
                 }
+                completion()
+                return
+            }
+
+            guard listener.peerIsOurs(endpoint.port) else {
+                fail(line, "Refused response from 127.0.0.1:\(endpoint.port): connected peer does not belong to this user.")
                 completion()
                 return
             }
@@ -213,15 +173,13 @@ public final class MCPBridge: @unchecked Sendable {
             case 200:
                 if let data, !data.isEmpty { output.writeLine(data) }
             case 204:
-                break // notification acknowledged, or a cancelled request: no reply is owed
+                break
             case 401:
-                // Stale token: the app restarted and reissued it. The server rejects before
-                // dispatching, so retrying is safe.
                 if !retried, let fresh = cache.refresh(replacing: endpoint) {
                     send(line, to: fresh, retried: true, recovered: recovered, completion: completion)
                     return
                 }
-                fail(line, "AgentController rejected the auth token (HTTP 401). Run `open -g -j /Applications/AgentController.app` after quitting it once to reissue one, or retry: the bridge re-reads the token on every restart.")
+                fail(line, "AgentController rejected the auth token (HTTP 401). Run `open -g -j /Applications/AgentController.app` after quitting it once to reissue one, or retry.")
             default:
                 fail(line, "AgentController rejected the request (HTTP \(http.statusCode)).")
             }
@@ -229,14 +187,10 @@ public final class MCPBridge: @unchecked Sendable {
         }.resume()
     }
 
-    /// The app is dead (or its files are stale): start it in the background, wait for the
-    /// endpoint it publishes and deliver `line` there — late instead of failed. The wait blocks a
-    /// thread for up to `relaunchWait`, so it runs on the work queue, never on the URLSession
-    /// delegate queue that reported the refused connection (that queue delivers every reply).
     private func relaunchAndResend(_ line: Data, completion: @escaping () -> Void) {
         work.async { [self] in
             launcher.launch()
-            if let fresh = cache.awaitEndpoint(timeout: relaunchWait, accept: { [listener] in listener.isOurs($0.port) }) {
+            if let fresh = cache.awaitEndpoint(timeout: relaunchWait, accept: { [listener] in listener.isOurs($0) }) {
                 send(line, to: fresh, retried: true, recovered: true, completion: completion)
             } else {
                 fail(line, Self.notRunningMessage)
@@ -245,14 +199,11 @@ public final class MCPBridge: @unchecked Sendable {
         }
     }
 
-    /// Worded for the agent, not the human: the fix is a command it can run itself.
     static let notRunningMessage = "AgentController is not running and the bridge could not start it. "
         + "Run `open -g -j /Applications/AgentController.app` yourself (background, no focus change), "
         + "wait a few seconds and retry. Do not ask the user to launch it; if the app is not installed, "
         + "build it with ./build.sh in the agentcontroller repo."
 
-    /// Answers an undeliverable request under its own id. A notification has nobody waiting, so
-    /// it gets a line on stderr instead, which MCP clients surface in their server logs.
     private func fail(_ line: Data, _ message: String) {
         FileHandle.standardError.write(Data("agentcontroller mcp: \(message)\n".utf8))
         guard let id = MCPLine.envelope(of: line).id else { return }
@@ -262,39 +213,57 @@ public final class MCPBridge: @unchecked Sendable {
 
 protocol LineOutput: AnyObject, Sendable {
     func writeLine(_ body: Data)
-    func flush()
+    func flush(timeout: TimeInterval)
+    func cancelAndFlush(timeout: TimeInterval)
 }
 
-/// The only writer to stdout. A serial queue makes each line atomic with respect to the
-/// others: replies can be megabytes (a screenshot), far past the pipe's atomic-write size, so
-/// unserialised writers would interleave mid-line.
+extension LineOutput {
+    func flush() { flush(timeout: 2.0) }
+    func flush(timeout: TimeInterval) {}
+    func cancelAndFlush(timeout: TimeInterval) { flush(timeout: timeout) }
+}
+
+/// Serialized writer to stdout so large multi-megabyte replies never interleave mid-line.
 final class StdoutWriter: LineOutput, @unchecked Sendable {
     private let queue = DispatchQueue(label: "agentcontroller.mcp.stdout")
+    private let shuttingDown = OnceFlag()
 
     func writeLine(_ body: Data) {
-        queue.async {
+        queue.async { [self] in
+            if shuttingDown.isClaimed { return }
             let line = MCPLine.singleLine(body)
-            guard Self.writeAll(line), Self.writeAll(Data([0x0A])) else {
-                // The client closed our stdout: nobody is left to answer.
+            guard writeAll(line), writeAll(Data([0x0A])) else {
                 exit(0)
             }
         }
     }
 
-    /// Returns once every line queued so far has been written.
-    func flush() {
-        queue.sync {}
+    /// Waits up to `timeout` seconds for queued lines to finish without deadlocking on a wedged pipe.
+    func flush(timeout: TimeInterval = 2.0) {
+        let done = DispatchSemaphore(value: 0)
+        queue.async { done.signal() }
+        _ = done.wait(timeout: .now() + max(0, timeout))
     }
 
-    private static func writeAll(_ data: Data) -> Bool {
+    /// Marks shutdown so any EAGAIN retry loop exits promptly instead of hanging signal termination.
+    func cancelAndFlush(timeout: TimeInterval = 0.5) {
+        _ = shuttingDown.claim()
+        flush(timeout: timeout)
+    }
+
+    private func writeAll(_ data: Data) -> Bool {
         data.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return true }
             var offset = 0
             while offset < raw.count {
+                if shuttingDown.isClaimed { return false }
                 let written = write(STDOUT_FILENO, base + offset, raw.count - offset)
                 if written < 0 {
                     if errno == EINTR { continue }
-                    if errno == EAGAIN { usleep(1_000); continue }
+                    if errno == EAGAIN {
+                        usleep(1_000)
+                        continue
+                    }
                     return false
                 }
                 offset += written

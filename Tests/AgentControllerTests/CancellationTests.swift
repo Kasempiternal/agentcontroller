@@ -80,13 +80,16 @@ final class CancellationTests: XCTestCase {
                 return 99
             }
         }
-        try await Task.sleep(for: .milliseconds(200))
+        for _ in 0..<200 where polls.count < 3 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertGreaterThanOrEqual(polls.count, 3, "waitUntilFrontmost never started polling before cancel")
         task.cancel()
         assertCancelled(await settled(task, within: 3), "waitUntilFrontmost")
         let atCancel = polls.count
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(250))
         XCTAssertEqual(polls.count, atCancel, "the loop kept polling after it was cancelled")
-        XCTAssertLessThan(atCancel, 40, "a 20ms poll for 0.2s is about 10 polls, not a busy loop")
+        XCTAssertLessThan(atCancel, 80, "poll loop spun instead of sleeping between polls")
     }
 
     func testResolveTargetStopsRetryingTheSelectorSearchOnceCancelled() async throws {

@@ -1,3 +1,4 @@
+import CoreJSON
 import Foundation
 import Network
 import Security
@@ -13,10 +14,14 @@ public actor HTTPServer {
     private var port: UInt16 = 0
     private var stopped = false
     private var onPortChange: (@Sendable (UInt16, String) -> Void)?
+    private var onFailure: (@Sendable () -> Void)?
 
     /// Shared with the `@Sendable` connection handlers, which validate the Host header against
-    /// it — and which therefore must see the new port after a listener restart.
+    /// it and must see the new port after a listener restart.
     private let portBox = PortBox()
+
+    /// Shared serial queue for NWConnection callbacks (non-blocking, avoids per-request queue allocation).
+    private static let connectionQueue = DispatchQueue(label: "agentcontroller.http.conn")
 
     /// Per-launch bearer token. Generated in `init` (before `start()` ever runs)
     /// so there is never an auth-not-armed window. 256 bits of CSPRNG entropy,
@@ -27,12 +32,18 @@ public actor HTTPServer {
     /// Max accepted request body size (16 MiB). Larger bodies are rejected with 413.
     private static let maxBodySize = 16 * 1024 * 1024
 
+    /// Max accepted HTTP header block size (64 KiB).
+    private static let maxHeaderSize = 64 * 1024
+
     /// Cap on the `X-AC-Client` value so a client cannot make us hold arbitrary strings as
     /// in-flight keys.
     private static let maxClientIdLength = 128
 
     /// Wall-clock deadline for a complete request to arrive (slowloris protection).
     private let readDeadline: TimeInterval
+
+    /// Wall-clock deadline for writing a response (zero-window peer protection).
+    private static let writeDeadline: TimeInterval = 15
 
     /// Restart attempts after a listener dies, with doubling backoff from 0.5s.
     private static let restartAttempts = 6
@@ -46,11 +57,14 @@ public actor HTTPServer {
     }
 
     /// Called with the new port AND the new token whenever the listener had to be rebuilt
-    /// after it failed. The bridges re-read both files on a connection failure or a 401, so
-    /// the owner of those files must rewrite them here — token first. Not called for the
-    /// initial `start()`.
+    /// after it failed. Not called for the initial `start()`.
     public func setPortChangeHandler(_ handler: @escaping @Sendable (UInt16, String) -> Void) {
         onPortChange = handler
+    }
+
+    /// Called if the listener dies permanently after exhausting all restart attempts.
+    public func setFailureHandler(_ handler: @escaping @Sendable () -> Void) {
+        onFailure = handler
     }
 
     /// 32 random bytes (256 bits) from the system CSPRNG, hex-encoded.
@@ -58,8 +72,6 @@ public actor HTTPServer {
         var bytes = [UInt8](repeating: 0, count: 32)
         let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         if status != errSecSuccess {
-            // Fallback: SecRandomCopyBytes effectively never fails on macOS, but
-            // never ship a predictable token — synthesize from UUIDs if it does.
             for i in 0..<bytes.count {
                 bytes[i] = UInt8.random(in: UInt8.min...UInt8.max)
             }
@@ -72,9 +84,6 @@ public actor HTTPServer {
         return try await launchListener(preferring: nil)
     }
 
-    /// Binds a fresh loopback listener, resuming exactly once: on `.ready`, or on a failure or
-    /// cancellation that happens before it. A `.failed` AFTER ready is a dead server, and is
-    /// routed to `listenerFailed` instead of being dropped.
     private func launchListener(preferring preferred: UInt16?) async throws -> UInt16 {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
@@ -92,30 +101,23 @@ public actor HTTPServer {
 
         do {
             let bound: UInt16 = try await withCheckedThrowingContinuation { continuation in
-                // Single-shot continuation guard. The stateUpdateHandler is @Sendable and
-                // may fire concurrently with retries, so guard resume() with a lock-backed box.
-                let resumeBox = ContinuationBox()
+                let latch = OnceThrowingLatch(continuation)
 
                 listener.stateUpdateHandler = { [weak self] state in
                     switch state {
                     case .ready:
-                        if let port = listener.port?.rawValue, resumeBox.claim() {
+                        if let port = listener.port?.rawValue {
                             portBox.set(port)
-                            continuation.resume(returning: port)
+                            latch.resume(returning: port)
                         }
                     case .failed(let error):
-                        if resumeBox.claim() {
+                        if latch.resume(throwing: error) {
                             listener.cancel()
-                            continuation.resume(throwing: error)
                         } else {
                             Task { await self?.listenerFailed(listener) }
                         }
                     case .cancelled:
-                        // Cancelled before ready (stop() raced start()): without this the
-                        // continuation is never resumed and start() hangs forever.
-                        if resumeBox.claim() {
-                            continuation.resume(throwing: CancellationError())
-                        }
+                        latch.resume(throwing: CancellationError())
                     default:
                         break
                     }
@@ -144,25 +146,17 @@ public actor HTTPServer {
         }
     }
 
-    /// The listener died while serving (NWListener reports `.failed` when its socket is torn
-    /// down — network stack reset, wake from sleep). Without this the app kept showing
-    /// "Running on port N" while nothing listened on it.
     func listenerFailed(_ failed: NWListener) async {
         guard !stopped, listener === failed else { return }
         failed.cancel()
         listener = nil
 
-        // New token for the new listener. While the old one was down its port was free,
-        // and a bridge that still had it cached may have sent `Authorization: Bearer <old>`
-        // to whatever process grabbed it in that window. Rotating makes such a captured
-        // token worthless; bridges recover by re-reading the token file on 401.
         authToken = Self.generateToken()
 
         var delay: UInt64 = 500_000_000
         for _ in 0..<Self.restartAttempts {
             if stopped { return }
             do {
-                // Same port first, so bridges that cached it keep working untouched.
                 let reborn: UInt16
                 do { reborn = try await launchListener(preferring: port) }
                 catch { reborn = try await launchListener(preferring: nil) }
@@ -178,13 +172,39 @@ public actor HTTPServer {
                 delay = min(delay * 2, 8_000_000_000)
             }
         }
-        print("AgentController MCP listener failed and could not be restarted")
+        port = 0
+        portBox.set(0)
+        onFailure?()
+        FileHandle.standardError.write(Data("AgentController MCP listener failed and could not be restarted\n".utf8))
     }
 
     public func stop() {
         stopped = true
         listener?.cancel()
         listener = nil
+    }
+
+    // MARK: - Connection handling
+
+    struct ParsedHead: Sendable, Equatable {
+        let method: String
+        let path: String
+        let headers: [String: String]
+        let contentLength: Int
+        let bodyStart: Int
+    }
+
+    enum HeadError: Error, Sendable, Equatable {
+        case badRequest(String)
+        case payloadTooLarge
+        case methodNotAllowed
+        case notFound
+    }
+
+    private enum ReceiveOutcome: Sendable {
+        case ok(head: ParsedHead, body: Data)
+        case rejected(status: String, message: String, extraHeaders: [String: String])
+        case dropped
     }
 
     private static func handleConnection(
@@ -194,40 +214,41 @@ public actor HTTPServer {
         expectedPort: UInt16,
         readDeadline: TimeInterval
     ) async {
-        connection.start(queue: DispatchQueue(label: "agentcontroller.http.conn"))
+        connection.start(queue: connectionQueue)
 
-        let received = await receiveHTTPRequest(connection, deadline: readDeadline)
+        let outcome = await receiveHTTPRequest(connection, deadline: readDeadline)
 
-        guard let requestData = received.data else {
-            // Either an empty/closed connection, or an over-limit body (413).
-            if received.tooLarge {
-                await sendResponse(connection, data: buildSimpleResponse(
-                    status: "413 Payload Too Large",
-                    message: "Request body exceeds limit"))
-            }
+        let head: ParsedHead
+        let body: Data
+        switch outcome {
+        case .ok(let parsedHead, let parsedBody):
+            head = parsedHead
+            body = parsedBody
+        case .rejected(let status, let message, let extra):
+            await sendResponse(connection, data: buildSimpleResponse(status: status, message: message, extraHeaders: extra))
+            connection.cancel()
+            return
+        case .dropped:
             connection.cancel()
             return
         }
 
-        let headers = parseHeaders(from: requestData)
-
-        // P0.2 — reject DNS-rebinding / browser-originated requests.
-        // A stdio bridge never sets Origin; only a browser does.
-        if headers["origin"] != nil {
+        // Reject DNS-rebinding / browser-originated requests.
+        if head.headers["origin"] != nil {
             await sendResponse(connection, data: buildSimpleResponse(
                 status: "403 Forbidden", message: "Origin not allowed"))
             connection.cancel()
             return
         }
-        if !isHostAllowed(headers["host"], expectedPort: expectedPort) {
+        if !isHostAllowed(head.headers["host"], expectedPort: expectedPort) {
             await sendResponse(connection, data: buildSimpleResponse(
                 status: "403 Forbidden", message: "Host not allowed"))
             connection.cancel()
             return
         }
 
-        // P0.1 — require Authorization: Bearer <authToken>, constant-time compare.
-        guard let authValue = headers["authorization"],
+        // Require Authorization: Bearer <authToken>, constant-time compare.
+        guard let authValue = head.headers["authorization"],
               authMatches(authValue, expected: authToken) else {
             await sendResponse(connection, data: buildSimpleResponse(
                 status: "401 Unauthorized",
@@ -237,16 +258,17 @@ public actor HTTPServer {
             return
         }
 
-        let body = extractBody(from: requestData)
-        let clientId = headers["x-ac-client"]
+        let clientId = head.headers["x-ac-client"]
             .map { String($0.prefix(maxClientIdLength)) }
             .flatMap { $0.isEmpty ? nil : $0 }
 
-        // Its own Task so a client that gives up (curl --max-time, a killed bridge) can stop
-        // the work instead of leaving a tool running for a caller that is gone.
         let work = Task { await handler(body, clientId) }
-        cancelWhenPeerCloses(connection) { work.cancel() }
+        let workFinished = OnceFlag()
+        cancelWhenPeerCloses(connection) {
+            if !workFinished.isClaimed { work.cancel() }
+        }
         let responseBody = await work.value
+        _ = workFinished.claim()
 
         let httpResponse: Data
         if let responseBody {
@@ -259,14 +281,9 @@ public actor HTTPServer {
         connection.cancel()
     }
 
-    /// Once the request is read nothing else is expected on the connection, so the only thing
-    /// a pending receive can report is the peer going away (FIN, or a reset). That is a hang-up
-    /// whether or not the client ever intended to read the response; a client that half-closes
-    /// after sending and still waits for a reply would be cancelled here, and no client of this
-    /// server does that (bridges use curl/URLSession, which hold the socket open).
     private static func cancelWhenPeerCloses(_ connection: NWConnection, _ onClose: @escaping @Sendable () -> Void) {
         func listen() {
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { content, _, isComplete, error in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
                 if error != nil || isComplete {
                     onClose()
                     return
@@ -277,28 +294,16 @@ public actor HTTPServer {
         listen()
     }
 
-    /// Result of an attempted request read. `tooLarge` flags an over-limit body so
-    /// the caller can answer 413 rather than silently dropping the connection.
-    private struct ReceiveResult {
-        let data: Data?
-        let tooLarge: Bool
-    }
-
-    private static func receiveHTTPRequest(_ connection: NWConnection, deadline: TimeInterval) async -> ReceiveResult {
-        // Race the receive loop against a wall-clock deadline (slowloris protection).
-        let timedOut = Flag()
-        let received = await withTaskGroup(of: ReceiveResult?.self) { group -> ReceiveResult? in
+    private static func receiveHTTPRequest(_ connection: NWConnection, deadline: TimeInterval) async -> ReceiveOutcome {
+        let timedOut = OnceFlag()
+        let received = await withTaskGroup(of: ReceiveOutcome?.self) { group -> ReceiveOutcome? in
             group.addTask {
                 await receiveLoop(connection)
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(deadline * 1_000_000_000))
-                // A cancelled sleep means the request arrived in time.
+                try? await Task.sleep(nanoseconds: UInt64(max(0, deadline) * 1_000_000_000))
                 guard !Task.isCancelled else { return nil }
-                timedOut.set()
-                // The receive child is parked in a continuation that group.cancelAll() cannot
-                // wake; without this the group waited on it forever and the deadline never
-                // fired. Cancelling the connection completes that receive with an error.
+                _ = timedOut.claim()
                 connection.cancel()
                 return nil
             }
@@ -310,52 +315,78 @@ public actor HTTPServer {
             }
             return nil
         }
-        if timedOut.isSet { return ReceiveResult(data: nil, tooLarge: false) }
-        return received ?? ReceiveResult(data: nil, tooLarge: false)
+        if timedOut.isClaimed { return .dropped }
+        return received ?? .dropped
     }
 
     private static let continueResponse = Data("HTTP/1.1 100 Continue\r\n\r\n".utf8)
 
-    private static func receiveLoop(_ connection: NWConnection) async -> ReceiveResult {
-        await withCheckedContinuation { (continuation: CheckedContinuation<ReceiveResult, Never>) in
-            let resumeBox = ContinuationBox()
+    private static func receiveLoop(_ connection: NWConnection) async -> ReceiveOutcome {
+        await withCheckedContinuation { (continuation: CheckedContinuation<ReceiveOutcome, Never>) in
+            let latch = OnceLatch(continuation)
             var accumulated = Data()
-            var headersInspected = false
-            func finish(_ result: ReceiveResult) {
-                if resumeBox.claim() {
-                    continuation.resume(returning: result)
-                }
+            var parsedHead: ParsedHead?
+            var headerSearchFrom = 0
+
+            func finish(_ outcome: ReceiveOutcome) {
+                latch.resume(outcome)
             }
+
             func receive() {
                 connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { content, _, isComplete, error in
                     if let data = content {
                         accumulated.append(data)
                     }
-                    // Bound total buffered bytes regardless of Content-Length honesty.
-                    if accumulated.count > maxBodySize + 65536 {
-                        finish(ReceiveResult(data: nil, tooLarge: true))
-                        return
-                    }
-                    // Reject early once headers declare an over-limit body.
-                    if let declared = declaredContentLength(accumulated), declared > maxBodySize {
-                        finish(ReceiveResult(data: nil, tooLarge: true))
-                        return
-                    }
-                    if let complete = parseHTTPComplete(accumulated) {
-                        finish(ReceiveResult(data: complete, tooLarge: false))
-                        return
-                    }
-                    // curl sends `Expect: 100-continue` with bodies over 1 MiB and then WAITS
-                    // for the interim response before sending the body — measured 1.004s of
-                    // pure stall on a 1.1 MB request, against 6ms once answered.
-                    if !headersInspected, findHeaderEnd(in: accumulated) != nil {
-                        headersInspected = true
-                        if parseHeaders(from: accumulated)["expect"]?.lowercased() == "100-continue" {
-                            connection.send(content: continueResponse, completion: .idempotent)
+
+                    // Parse headers exactly once when `\r\n\r\n` first arrives.
+                    if parsedHead == nil {
+                        if let headerEnd = findHeaderEnd(in: accumulated, from: headerSearchFrom) {
+                            switch parseHead(accumulated, bodyStart: headerEnd) {
+                            case .success(let head):
+                                parsedHead = head
+                                // Answer `Expect: 100-continue` only after headers and size passed validation.
+                                if head.headers["expect"]?.lowercased() == "100-continue",
+                                   accumulated.count < head.bodyStart + head.contentLength {
+                                    connection.send(content: continueResponse, completion: .idempotent)
+                                }
+                            case .failure(let headError):
+                                finish(Self.outcome(for: headError))
+                                return
+                            }
+                        } else {
+                            if accumulated.count > maxHeaderSize {
+                                finish(.rejected(status: "431 Request Header Fields Too Large",
+                                                 message: "Request headers exceed limit", extraHeaders: [:]))
+                                return
+                            }
+                            headerSearchFrom = max(0, accumulated.count - 3)
                         }
                     }
+
+                    if let head = parsedHead {
+                        let totalNeeded = head.bodyStart + head.contentLength
+                        if accumulated.count >= totalNeeded {
+                            let body = Data(accumulated[head.bodyStart..<totalNeeded])
+                            finish(.ok(head: head, body: body))
+                            return
+                        }
+                        if accumulated.count > maxBodySize + maxHeaderSize {
+                            finish(.rejected(status: "413 Payload Too Large",
+                                             message: "Request body exceeds limit", extraHeaders: [:]))
+                            return
+                        }
+                    }
+
                     if error != nil || isComplete {
-                        finish(ReceiveResult(data: accumulated.isEmpty ? nil : accumulated, tooLarge: false))
+                        if accumulated.isEmpty {
+                            finish(.dropped)
+                        } else if parsedHead != nil {
+                            // Premature EOF before declared Content-Length arrived: never pass truncated JSON.
+                            finish(.rejected(status: "400 Bad Request",
+                                             message: "Incomplete request body", extraHeaders: [:]))
+                        } else {
+                            finish(.dropped)
+                        }
                         return
                     }
                     receive()
@@ -365,63 +396,95 @@ public actor HTTPServer {
         }
     }
 
-    private static let headerTerminator: [UInt8] = [0x0D, 0x0A, 0x0D, 0x0A] // \r\n\r\n
-
-    /// Bounds-safe: returns the index just past the first `\r\n\r\n`, or nil.
-    /// Safe for 0–3 byte and truncated inputs (no ClosedRange trap).
-    private static func findHeaderEnd(in data: Data) -> Int? {
-        data.range(of: Data(Self.headerTerminator))?.upperBound
-    }
-
-    /// Parse Content-Length from a (possibly partial) buffer, if headers are complete.
-    private static func declaredContentLength(_ data: Data) -> Int? {
-        guard let bodyStart = findHeaderEnd(in: data) else { return nil }
-        let headerStr = String(data: data.prefix(bodyStart), encoding: .utf8) ?? ""
-        for line in headerStr.split(separator: "\r\n") {
-            if line.lowercased().hasPrefix("content-length:") {
-                let value = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
-                return Int(value)
-            }
+    private static func outcome(for headError: HeadError) -> ReceiveOutcome {
+        switch headError {
+        case .badRequest(let msg):
+            return .rejected(status: "400 Bad Request", message: msg, extraHeaders: [:])
+        case .payloadTooLarge:
+            return .rejected(status: "413 Payload Too Large", message: "Request body exceeds limit", extraHeaders: [:])
+        case .methodNotAllowed:
+            return .rejected(status: "405 Method Not Allowed", message: "Only POST is allowed", extraHeaders: ["Allow": "POST"])
+        case .notFound:
+            return .rejected(status: "404 Not Found", message: "Endpoint is POST /mcp", extraHeaders: [:])
         }
-        return nil
     }
 
-    private static func parseHTTPComplete(_ data: Data) -> Data? {
-        guard let bodyStart = findHeaderEnd(in: data) else { return nil }
+    private static let headerTerminator = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
 
-        let contentLength = declaredContentLength(data) ?? 0
-        guard contentLength >= 0, contentLength <= maxBodySize else { return nil }
+    static func findHeaderEnd(in data: Data, from offset: Int = 0) -> Int? {
+        let start = min(max(0, offset), data.count)
+        guard start < data.count else { return nil }
+        return data.range(of: headerTerminator, in: start..<data.count)?.upperBound
+    }
 
-        let totalNeeded = bodyStart + contentLength
-        if data.count >= totalNeeded {
-            return data.prefix(totalNeeded)
+    /// Strict HTTP/1.x head parser: validates UTF-8, request line (`POST /mcp HTTP/1.x`),
+    /// rejects `Transfer-Encoding`, rejects duplicate/non-integer/negative/over-limit `Content-Length`.
+    static func parseHead(_ data: Data, bodyStart: Int) -> Result<ParsedHead, HeadError> {
+        let headerBytes = data.prefix(bodyStart)
+        guard let headerStr = String(bytes: headerBytes, encoding: .utf8) else {
+            return .failure(.badRequest("Malformed non-UTF-8 HTTP headers"))
         }
-        return nil
-    }
 
-    /// Bounds-safe for 0–3 byte and header-only inputs.
-    private static func extractBody(from data: Data) -> Data {
-        guard let bodyStart = findHeaderEnd(in: data) else { return Data() }
-        return Data(data.dropFirst(bodyStart))
-    }
+        let lines = headerStr.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first, !requestLine.isEmpty else {
+            return .failure(.badRequest("Missing HTTP request line"))
+        }
 
-    /// Parse request headers into a lowercased-key dictionary. The request line is skipped.
-    private static func parseHeaders(from data: Data) -> [String: String] {
-        guard let bodyStart = findHeaderEnd(in: data) else { return [:] }
-        let headerStr = String(data: data.prefix(bodyStart), encoding: .utf8) ?? ""
-        var result: [String: String] = [:]
-        var isFirstLine = true
-        for line in headerStr.split(separator: "\r\n", omittingEmptySubsequences: true) {
-            if isFirstLine {
-                isFirstLine = false // request line ("POST /mcp HTTP/1.1")
-                continue
+        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[2].hasPrefix("HTTP/1.") else {
+            return .failure(.badRequest("Malformed HTTP request line"))
+        }
+        let method = String(parts[0])
+        let target = String(parts[1])
+
+        guard method == "POST" else {
+            return .failure(.methodNotAllowed)
+        }
+        guard target == "/mcp" else {
+            return .failure(.notFound)
+        }
+
+        var headers: [String: String] = [:]
+        var contentLength: Int?
+
+        for line in lines.dropFirst() {
+            if line.isEmpty { break }
+            guard let colon = line.firstIndex(of: ":") else {
+                return .failure(.badRequest("Malformed HTTP header line"))
             }
-            guard let colon = line.firstIndex(of: ":") else { continue }
             let key = line[line.startIndex..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            if !key.isEmpty { result[key] = value }
+            guard !key.isEmpty else {
+                return .failure(.badRequest("Empty HTTP header name"))
+            }
+
+            if key == "transfer-encoding" {
+                return .failure(.badRequest("Transfer-Encoding is not supported"))
+            }
+            if key == "content-length" {
+                if contentLength != nil {
+                    return .failure(.badRequest("Duplicate Content-Length header"))
+                }
+                guard !value.isEmpty,
+                      value.unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }),
+                      let parsed = Int(value) else {
+                    return .failure(.badRequest("Invalid Content-Length header"))
+                }
+                if parsed > maxBodySize {
+                    return .failure(.payloadTooLarge)
+                }
+                contentLength = parsed
+            }
+            headers[key] = value
         }
-        return result
+
+        return .success(ParsedHead(
+            method: method,
+            path: target,
+            headers: headers,
+            contentLength: contentLength ?? 0,
+            bodyStart: bodyStart
+        ))
     }
 
     /// Allow only loopback Host values for this server's port (DNS-rebinding defense).
@@ -434,8 +497,6 @@ public actor HTTPServer {
         return allowed.contains(host.lowercased())
     }
 
-    /// Constant-time bearer-token check. Parses "Bearer <token>" then compares the
-    /// token bytes without early exit on the first differing byte.
     private static func authMatches(_ headerValue: String, expected: String) -> Bool {
         let trimmed = headerValue.trimmingCharacters(in: .whitespaces)
         let prefix = "bearer "
@@ -444,10 +505,7 @@ public actor HTTPServer {
         return constantTimeEquals(Array(presented.utf8), Array(expected.utf8))
     }
 
-    /// Length-aware constant-time comparison: accumulate XOR over equal-length arrays.
     private static func constantTimeEquals(_ a: [UInt8], _ b: [UInt8]) -> Bool {
-        // Length difference is itself a (safe) early signal; still fold both lengths
-        // into the result so equal-length-but-different inputs take constant time.
         var diff: UInt8 = a.count == b.count ? 0 : 1
         let count = max(a.count, b.count)
         guard count > 0 else { return diff == 0 }
@@ -466,14 +524,14 @@ public actor HTTPServer {
         return response
     }
 
-    /// Generic non-2xx response builder (401/403/413/etc.) with a tiny JSON body.
-    private static func buildSimpleResponse(
+    /// Generic non-2xx response builder (400/401/403/404/405/413/431) with properly JSON-encoded error body.
+    static func buildSimpleResponse(
         status: String,
         message: String,
         extraHeaders: [String: String] = [:]
     ) -> Data {
-        let bodyString = "{\"error\":\"\(message)\"}"
-        let body = Data(bodyString.utf8)
+        let body = (try? JSONSerialization.data(withJSONObject: ["error": message]))
+            ?? Data(#"{"error":"Request failed"}"#.utf8)
         var header = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\n"
         for (k, v) in extraHeaders {
             header += "\(k): \(v)\r\n"
@@ -486,31 +544,19 @@ public actor HTTPServer {
 
     private static func sendResponse(_ connection: NWConnection, data: Data) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let resumeBox = ContinuationBox()
-            connection.send(content: data, completion: .contentProcessed { _ in
-                if resumeBox.claim() {
-                    continuation.resume()
+            let latch = OnceLatch(continuation)
+            let timeoutTask = Task {
+                try? await Task.sleep(for: .seconds(writeDeadline))
+                guard !Task.isCancelled else { return }
+                if latch.resume(()) {
+                    connection.cancel()
                 }
+            }
+            connection.send(content: data, completion: .contentProcessed { _ in
+                timeoutTask.cancel()
+                latch.resume(())
             })
         }
-    }
-}
-
-// MARK: - Concurrency helpers
-
-/// Lock-backed single-shot flag for safely resuming a continuation exactly once
-/// from `@Sendable` callbacks that may fire more than once or concurrently.
-private final class ContinuationBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var done = false
-
-    /// Returns true exactly once (the first caller), false thereafter.
-    func claim() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if done { return false }
-        done = true
-        return true
     }
 }
 
@@ -525,23 +571,6 @@ private final class PortBox: @unchecked Sendable {
     }
 
     func get() -> UInt16 {
-        lock.lock(); defer { lock.unlock() }
-        return value
-    }
-}
-
-/// Lock-backed one-way flag for `@Sendable` closures that must tell a sibling task something
-/// happened (here: the read deadline fired, so a failed receive is a timeout, not a request).
-private final class Flag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-
-    func set() {
-        lock.lock(); defer { lock.unlock() }
-        value = true
-    }
-
-    var isSet: Bool {
         lock.lock(); defer { lock.unlock() }
         return value
     }

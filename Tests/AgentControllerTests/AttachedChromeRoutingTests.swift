@@ -1,11 +1,11 @@
 import XCTest
+import CoreJSON
 import MCPServer
 @testable import MCPTools
 @testable import AccessibilityEngine
 
-/// 3.1.2: a page for a Chrome that publishes a debug port goes in as a background tab over CDP.
-/// 3.1.1 handed it to LaunchServices: Chrome came to the front on every call and every call left
-/// one more tab (release Chrome, 15/10/2026). None of these tests opens a browser.
+/// A page for a Chrome that publishes a debug port goes in as a background tab over CDP,
+/// routed through `TargetResolver` with typed endpoints and zero private dictionary keys.
 final class AttachedChromeRoutingTests: XCTestCase {
 
     override func setUp() {
@@ -24,28 +24,34 @@ final class AttachedChromeRoutingTests: XCTestCase {
         AttachedChrome.resolverOverride = { browser in browser.bundleId == "com.google.Chrome" ? port : nil }
     }
 
-    private func rewritten(_ prepared: BrowserRouting.Prepared, file: StaticString = #filePath, line: UInt = #line) -> JSONValue? {
-        guard case .rewritten(let args, _) = prepared else {
-            XCTFail("expected the call to be rewritten, got \(prepared)", file: file, line: line)
+    private func cdpEndpoint(
+        _ resolution: TargetResolver.Resolution,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> (TargetIdentity, JSONValue)? {
+        guard case .cdp(let identity, let args) = resolution else {
+            XCTFail("expected .cdp resolution, got \(resolution)", file: file, line: line)
             return nil
         }
-        return args
+        return (identity, args)
     }
 
     func testASnapshotOfAChromePageGoesToTheDebugPortNotLaunchServices() async throws {
         try attachChrome()
         let before = await MainActor.run { BrowserNavigator.launchServicesOpens }
-        let prepared = try await BrowserRouting.prepare(
-            name: "snapshot", arguments: .object(["app": .string("chrome"), "url": .string("https://example.com/keys")]))
-        let args = try XCTUnwrap(rewritten(prepared))
+        let resolved = try await TargetResolver.resolve(
+            name: "snapshot",
+            arguments: .object(["app": .string("chrome"), "url": .string("https://example.com/keys")])
+        )
+        let (identity, args) = try XCTUnwrap(cdpEndpoint(resolved))
         XCTAssertEqual(args["url"]?.stringValue, "https://example.com/keys")
-        XCTAssertEqual(args[BrowserRouting.attachedPortKey]?.intValue, 9333)
         XCTAssertEqual(args["headless"]?.boolValue, false)
         XCTAssertNil(args["app"], "the page is the identity now, not the app")
+        XCTAssertNil(args["_cdpPort"], "v4 carries attachedPort on TargetIdentity, never in JSON")
+        XCTAssertNil(args["_pageURL"], "v4 carries pageHint on TargetIdentity, never in JSON")
         let after = await MainActor.run { BrowserNavigator.launchServicesOpens }
         XCTAssertEqual(after, before, "the page was handed to LaunchServices")
 
-        let identity = try XCTUnwrap(BackendRouter.identity(from: args))
         XCTAssertEqual(identity.kind, .url)
         XCTAssertEqual(identity.attachedPort, 9333)
         XCTAssertFalse(identity.headless)
@@ -53,72 +59,92 @@ final class AttachedChromeRoutingTests: XCTestCase {
 
     func testEveryNavigatingToolTakesTheSameRoute() async throws {
         try attachChrome()
-        for tool in BrowserRouting.navigatingTools {
-            let prepared = try await BrowserRouting.prepare(
-                name: tool, arguments: .object(["app": .string("Google Chrome"), "url": .string("https://example.com/")]))
-            XCTAssertEqual(rewritten(prepared)?[BrowserRouting.attachedPortKey]?.intValue, 9333, tool)
+        XCTAssertEqual(TargetResolver.navigatingTools.count, 8)
+        for tool in TargetResolver.navigatingTools {
+            let resolved = try await TargetResolver.resolve(
+                name: tool,
+                arguments: .object(["app": .string("Google Chrome"), "url": .string("https://example.com/")])
+            )
+            let (identity, _) = try XCTUnwrap(cdpEndpoint(resolved), tool)
+            XCTAssertEqual(identity.attachedPort, 9333, tool)
+            XCTAssertEqual(identity.kind, .url, tool)
         }
     }
 
-    /// An action naming the page acts on the tab already there; it never opens one.
+    /// An action naming the page acts on the tab already there via typed pageHint; it never opens one.
     func testAClickNamingAChromePageStaysOnThePageHint() async throws {
         try attachChrome()
-        let prepared = try await BrowserRouting.prepare(
+        let resolved = try await TargetResolver.resolve(
             name: "click",
-            arguments: .object(["app": .string("chrome"), "url": .string("https://example.com/keys"), "labelContains": .string("Save")]))
-        let args = try XCTUnwrap(rewritten(prepared))
+            arguments: .object(["app": .string("chrome"), "url": .string("https://example.com/keys"), "labelContains": .string("Save")])
+        )
+        let (identity, args) = try XCTUnwrap(cdpEndpoint(resolved))
+        XCTAssertEqual(identity.kind, .application)
+        XCTAssertEqual(identity.raw, "com.google.Chrome")
+        XCTAssertEqual(identity.pageHint?.absoluteString, "https://example.com/keys")
+        XCTAssertEqual(identity.attachedPort, 9333)
         XCTAssertEqual(args["app"]?.stringValue, "com.google.Chrome")
-        XCTAssertEqual(args[BrowserRouting.pageURLKey]?.stringValue, "https://example.com/keys")
-        XCTAssertNil(args[BrowserRouting.attachedPortKey])
         XCTAssertNil(args["url"])
     }
 
     func testOpenURLInChromeBecomesABackgroundTab() async throws {
         try attachChrome()
-        let prepared = await BrowserRouting.prepareOpenURL(.object(["browser": .string("chrome"), "url": .string("https://example.com/")]))
-        let args = try XCTUnwrap(rewritten(prepared))
-        XCTAssertEqual(args[BrowserRouting.attachedPortKey]?.intValue, 9333)
+        let resolved = try await TargetResolver.resolve(
+            name: "open_url",
+            arguments: .object(["browser": .string("chrome"), "url": .string("https://example.com/")])
+        )
+        let (identity, args) = try XCTUnwrap(cdpEndpoint(resolved))
+        XCTAssertEqual(identity.attachedPort, 9333)
         XCTAssertNil(args["browser"])
     }
 
     func testOpenURLKeepsItsOwnPathWhenItShouldNotBeABackgroundTab() async throws {
         try attachChrome()
-        let cases: [[String: JSONValue]] = [
+        let nativeCases: [[String: JSONValue]] = [
             ["browser": .string("chrome"), "url": .string("https://example.com/"), "foreground": .bool(true)],
-            ["browser": .string("chrome"), "url": .string("https://example.com/"), "headless": .bool(true)],
             ["url": .string("myapp://route")],
             ["browser": .string("safari"), "url": .string("https://example.com/")],
         ]
-        for arguments in cases {
-            let prepared = await BrowserRouting.prepareOpenURL(.object(arguments))
-            guard case .unchanged = prepared else { return XCTFail("\(arguments) was rewritten: \(prepared)") }
+        for arguments in nativeCases {
+            let resolved = try await TargetResolver.resolve(name: "open_url", arguments: .object(arguments))
+            guard case .native = resolved else {
+                return XCTFail("\(arguments) was not kept native: \(resolved)")
+            }
+        }
+        // headless:true with no browser routes to isolated headless CDP (not attached user Chrome).
+        let headlessResolved = try await TargetResolver.resolve(
+            name: "open_url",
+            arguments: .object(["url": .string("https://example.com/"), "headless": .bool(true)])
+        )
+        let (identity, _) = try XCTUnwrap(cdpEndpoint(headlessResolved))
+        XCTAssertTrue(identity.headless)
+        XCTAssertNil(identity.attachedPort)
+    }
+
+    func testNoDebugPortMeansNativeForOpenURL() async throws {
+        try XCTSkipUnless(BrowserResolver.named("chrome") != nil, "Google Chrome is not installed")
+        AttachedChrome.resolverOverride = { _ in nil }
+        let resolved = try await TargetResolver.resolve(
+            name: "open_url",
+            arguments: .object(["browser": .string("chrome"), "url": .string("https://example.com/")])
+        )
+        guard case .native = resolved else {
+            return XCTFail("routed to CDP without a debug port: \(resolved)")
         }
     }
 
-    func testNoDebugPortMeansNoRewriteForOpenURL() async throws {
-        try XCTSkipUnless(BrowserResolver.named("chrome") != nil, "Google Chrome is not installed")
-        AttachedChrome.resolverOverride = { _ in nil }
-        let prepared = await BrowserRouting.prepareOpenURL(.object(["browser": .string("chrome"), "url": .string("https://example.com/")]))
-        guard case .unchanged = prepared else { return XCTFail("rewritten without a debug port: \(prepared)") }
-    }
-
-    /// The router's private keys never come from a client: `_cdpPort` would pin the CDP backend to
-    /// any local port.
-    func testPrivateKeysFromAClientAreDropped() {
+    /// Forged `_cdpPort` / `_pageURL` keys sent by an untrusted client have zero effect in v4.
+    func testClientSentUnderscoreKeysAreIgnored() {
         let sent: JSONValue = .object([
-            "url": .string("https://example.com/"), BrowserRouting.attachedPortKey: .int(1234),
-            BrowserRouting.pageURLKey: .string("https://example.com/other"),
+            "url": .string("https://example.com/"),
+            "_cdpPort": .int(1234),
+            "_pageURL": .string("https://example.com/other"),
         ])
-        let kept = BrowserRouting.strippingPrivateKeys(sent)
-        XCTAssertNil(kept[BrowserRouting.attachedPortKey])
-        XCTAssertNil(kept[BrowserRouting.pageURLKey])
-        XCTAssertEqual(kept["url"]?.stringValue, "https://example.com/")
-        let plain: JSONValue = .object(["app": .string("Safari")])
-        XCTAssertEqual(BrowserRouting.strippingPrivateKeys(plain), plain)
+        let identity = BackendRouter.identity(from: sent)
+        XCTAssertNil(identity?.attachedPort)
+        XCTAssertNil(identity?.pageHint)
     }
 
-    /// The port must belong to the browser the call named (Edge on 9222 is not Chrome), and a
-    /// Chrome running from its code-sign clone is still Chrome.
     func testThePortMustBelongToTheNamedBrowsersBundle() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ac-bundles-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -148,9 +174,6 @@ final class AttachedChromeRoutingTests: XCTestCase {
         XCTAssertFalse(BrowserNavigator.sameDocument("https://example.com/inbox", root), "the site root is not every page on it")
     }
 
-    /// A browser that comes forward right after this server handed it a page is undone. Chromium
-    /// brings itself forward even while the user types; Safari honours the background flag, so a
-    /// Safari activation right after the user's own click or key is them going to look, and stays.
     func testAHandOffActivationIsUndoneAndAttributedToTheServer() {
         XCTAssertTrue(FocusWatcher.isStolenFocus(
             activatedPID: 42, drivenPIDs: [], expected: false, guardEnabled: true,

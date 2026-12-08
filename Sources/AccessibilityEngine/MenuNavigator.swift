@@ -1,5 +1,6 @@
+import ApplicationServices
 import Foundation
-import MCPServer
+import CoreJSON
 
 /// What a menu navigation actually did. A `Bool` collapsed four distinct outcomes into
 /// two, and the one it hid is the expensive one: `AXUIElementPerformAction(AXPress)`
@@ -260,16 +261,13 @@ public struct MenuNavigator {
 
             switch step {
             case .miss(let miss):
-                // Descent failed before reaching the leaf — make sure we didn't leave a
-                // menu hanging open. Route Escape to the target PID (background-safe) so
-                // closing a half-open menu never hits the global HID stream.
-                if index > 0 { InputSimulator.pressEscape(pid: pid) }
+                // Close any half-open menu on the app's own lane (background-safe).
+                if index > 0 { await lane.run { InputSimulator.pressEscape(pid: pid) } }
                 return .notFound(miss)
 
             case .leaf(let outcome):
-                // Pressing a disabled item does not dismiss the menu, so bail with Escape
-                // rather than leaving one hanging open over the user's screen.
-                if case .disabled = outcome, index > 0 { InputSimulator.pressEscape(pid: pid) }
+                // Pressing a disabled item does not dismiss the menu, so close it on-lane.
+                if case .disabled = outcome, index > 0 { await lane.run { InputSimulator.pressEscape(pid: pid) } }
                 return outcome
 
             case .opened(let menuItem, let label):
@@ -282,15 +280,13 @@ public struct MenuNavigator {
                     do {
                         try await AXExecutor.pause(submenuPollInterval)
                     } catch {
-                        // Cancelled with a menu held open by the presses above: close it
-                        // the same way a failed descent does.
-                        InputSimulator.pressEscape(pid: pid)
+                        // Cancelled with a menu held open: close it on-lane before rethrowing.
+                        await lane.run { InputSimulator.pressEscape(pid: pid) }
                         throw error
                     }
                 }
                 guard let next else {
-                    // No descendable submenu — bail and close the open menu.
-                    InputSimulator.pressEscape(pid: pid)
+                    await lane.run { InputSimulator.pressEscape(pid: pid) }
                     return .notFound(MenuMiss(segment: menuName, level: levelLabel, candidates: [], kind: .noSubmenu))
                 }
                 currentItems = next
@@ -300,28 +296,68 @@ public struct MenuNavigator {
         return .notFound(MenuMiss(segment: menuPath.last ?? "", level: level, candidates: [], kind: .noMatch))
     }
 
-    public static func getMenuStructure(pid: pid_t, maxDepth: Int = 3) -> JSONValue {
+    private static let menuNodeAttributes: [String] = [
+        kAXTitleAttribute as String,
+        kAXRoleAttribute as String,
+        kAXEnabledAttribute as String,
+        kAXChildrenAttribute as String,
+    ]
+
+    /// Default node budget for `getMenuStructure` so a huge dynamic menu cannot stall IPC.
+    public static let defaultMenuNodeBudget = 2_000
+
+    public static func getMenuStructure(pid: pid_t, maxDepth: Int = 3, maxNodes: Int = defaultMenuNodeBudget) -> JSONValue {
         let appElement = AXElement.application(pid: pid)
         guard let menuBar = appElement.menuBar else {
             return .object(["error": .string("No menu bar found")])
         }
-        return menuToJSON(menuBar, depth: 0, maxDepth: maxDepth)
+        let budget = max(1, maxNodes)
+        var visited = 0
+        var truncated = false
+        let root = menuToJSON(menuBar, depth: 0, maxDepth: maxDepth, budget: budget, visited: &visited, truncated: &truncated)
+        if truncated, case .object(var dict) = root {
+            dict["truncated"] = .bool(true)
+            dict["nodeBudget"] = .int(budget)
+            return .object(dict)
+        }
+        return root
     }
 
-    private static func menuToJSON(_ element: AXElement, depth: Int, maxDepth: Int) -> JSONValue {
+    private static func menuToJSON(
+        _ element: AXElement,
+        depth: Int,
+        maxDepth: Int,
+        budget: Int,
+        visited: inout Int,
+        truncated: inout Bool
+    ) -> JSONValue {
+        visited += 1
+        let attrs = element.readAttributes(menuNodeAttributes)
         var fields: [String: JSONValue] = [:]
-        if let title = element.title, !title.isEmpty {
+        if let title = attrs[kAXTitleAttribute as String] as? String, !title.isEmpty {
             fields["title"] = .string(title)
         }
-        if let role = element.role {
+        if let role = attrs[kAXRoleAttribute as String] as? String {
             fields["role"] = .string(role)
         }
-        fields["enabled"] = .bool(element.isEnabled)
+        fields["enabled"] = .bool((attrs[kAXEnabledAttribute as String] as? Bool) ?? true)
 
         if depth < maxDepth {
-            let kids = element.children
+            let kids = AXElement.elements(fromCFArray: attrs[kAXChildrenAttribute as String])
             if !kids.isEmpty {
-                fields["children"] = .array(kids.map { menuToJSON($0, depth: depth + 1, maxDepth: maxDepth) })
+                var childValues: [JSONValue] = []
+                childValues.reserveCapacity(kids.count)
+                for kid in kids {
+                    if visited >= budget {
+                        truncated = true
+                        break
+                    }
+                    childValues.append(menuToJSON(kid, depth: depth + 1, maxDepth: maxDepth,
+                                                  budget: budget, visited: &visited, truncated: &truncated))
+                }
+                if !childValues.isEmpty {
+                    fields["children"] = .array(childValues)
+                }
             }
         }
 

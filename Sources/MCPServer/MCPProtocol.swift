@@ -18,15 +18,19 @@ public struct MCPProtocolHandler: Sendable {
     /// Invoked with the tool name whenever `tools/call` dispatches a tool.
     /// The App layer wires this to AppState for telemetry; nil by default.
     private let onToolCall: (@Sendable (String) -> Void)?
+    /// Invoked after `tools/call` finishes with `(name, succeeded, durationMs)`.
+    private let onToolComplete: (@Sendable (String, Bool, Int) -> Void)?
     /// In-flight `tools/call` requests, so `notifications/cancelled` can stop the one it names.
     private let inFlight = InFlightRegistry()
 
     public init(
         toolProvider: MCPToolProvider,
-        onToolCall: (@Sendable (String) -> Void)? = nil
+        onToolCall: (@Sendable (String) -> Void)? = nil,
+        onToolComplete: (@Sendable (String, Bool, Int) -> Void)? = nil
     ) {
         self.toolProvider = toolProvider
         self.onToolCall = onToolCall
+        self.onToolComplete = onToolComplete
         // Real version from the bundle. Info.plist is injected via -sectcreate into
         // the executable's __TEXT,__info_plist section, so Bundle.main resolves it.
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
@@ -56,11 +60,9 @@ public struct MCPProtocolHandler: Sendable {
 
         let client = clientId ?? Self.anonymousClient
 
-        // MCP spec: notifications (no id) MUST NOT receive a response
-        guard let id = request.id else {
-            // A cancel with no session id names an id out of the namespace every header-less
-            // client shares — and they all number from 0, so it would stop another client's
-            // call. Those clients are still cancellable by hanging up.
+        // MCP spec: notifications (no `id` member) MUST NOT receive a response.
+        // An explicit `"id": null` IS a request and must be answered with `"id": null`.
+        if !request.hasID {
             if request.method == "notifications/cancelled", let clientId {
                 await cancelRequest(named: request.params, client: clientId)
             }
@@ -69,7 +71,16 @@ public struct MCPProtocolHandler: Sendable {
 
         let response: JSONRPCResponse?
         if request.method == "tools/call" {
-            response = await runCancellable(request, id: id, client: client)
+            if let id = request.id {
+                response = await runCancellable(request, id: id, client: client)
+            } else {
+                // Explicit `"id": null` cannot be targeted by `notifications/cancelled`,
+                // but still honors HTTP disconnect cancellation via Task.isCancelled.
+                let result = await RequestContext.$clientID.withValue(client) {
+                    await handleToolsCall(request)
+                }
+                response = Task.isCancelled ? nil : result
+            }
         } else {
             response = await dispatch(request)
         }
@@ -100,24 +111,32 @@ public struct MCPProtocolHandler: Sendable {
 
     /// Runs the call as its own Task so `notifications/cancelled` (and an HTTP disconnect,
     /// which cancels this task) can reach it. Returns nil when the call was cancelled.
+    /// The inner task waits on `gate` until registration completes so a pre-existing cancel
+    /// tombstone stops the call before `handleToolsCall` starts running.
     private func runCancellable(_ request: JSONRPCRequest, id: JSONRPCId, client: String) async -> JSONRPCResponse? {
         let key = InFlightRegistry.Key(client: client, id: id)
+        let gate = OnceSignal()
         let call = Task { () -> JSONRPCResponse? in
+            guard await gate.wait(timeout: 30), !Task.isCancelled else { return nil }
             let response = await RequestContext.$clientID.withValue(client) {
                 await handleToolsCall(request)
             }
-            // Tools that honour cancellation return or throw early; either way the client
-            // has abandoned the request and must not be sent a result for it.
             return Task.isCancelled ? nil : response
         }
-        guard let token = await inFlight.register(key, cancel: { call.cancel() }) else {
+        guard let token = await inFlight.register(key, cancel: {
             call.cancel()
+            gate.signal()
+        }) else {
+            call.cancel()
+            gate.signal()
             return nil
         }
+        gate.signal()
         let response = await withTaskCancellationHandler {
             await call.value
         } onCancel: {
             call.cancel()
+            gate.signal()
         }
         await inFlight.finish(key, token: token)
         return response
@@ -301,13 +320,20 @@ public struct MCPProtocolHandler: Sendable {
         // malformed (but spec-legal) call.
         let arguments = params["arguments"] ?? .object([:])
 
-        // Telemetry: notify the host that a tool is being dispatched.
+        let started = ContinuousClock.now
         onToolCall?(name)
 
         do {
             let result = try await toolProvider.callTool(name: name, arguments: arguments)
+            let elapsed = started.duration(to: .now)
+            let ms = max(0, Int(elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+            let succeeded = result["isError"]?.boolValue != true
+            onToolComplete?(name, succeeded, ms)
             return .success(result, id: request.id)
         } catch {
+            let elapsed = started.duration(to: .now)
+            let ms = max(0, Int(elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+            onToolComplete?(name, false, ms)
             let errorResult: JSONValue = .object([
                 "content": .array([
                     .object([

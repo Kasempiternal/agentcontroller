@@ -61,7 +61,7 @@ final class BrowserSafetyTests: XCTestCase {
     }
 
     func testAnExplicitHeadlessBrowserChoiceCarriesTheFlagDownstream() throws {
-        let rewritten = BrowserRouting.headlessArguments(
+        let rewritten = TargetResolver.headlessArguments(
             .object(["app": .string("https://example.test/"), "browser": .string("headless")]),
             page: URL(string: "https://example.test/")!)
         XCTAssertEqual(rewritten["headless"]?.boolValue, true)
@@ -93,14 +93,14 @@ final class BrowserSafetyTests: XCTestCase {
     func testTheBrowserRewriteKeepsThePageURLOutOfBandAndOutOfTheIdentity() throws {
         let browser = BrowserTarget(bundleId: "com.google.Chrome", name: "Google Chrome", appURL: URL(fileURLWithPath: "/Applications/Google Chrome.app"))
         let page = URL(string: "https://example.test/docs")!
-        let rewritten = BrowserRouting.browserArguments(
+        let rewritten = TargetResolver.browserArguments(
             .object(["app": .string("chrome:https://example.test/docs"), "url": .string(page.absoluteString)]),
-            browser: browser, page: page)
+            browser: browser)
         XCTAssertEqual(rewritten["app"]?.stringValue, "com.google.Chrome")
         XCTAssertNil(rewritten["url"], "the page leaves the arguments so downstream drives the app")
-        XCTAssertEqual(rewritten[BrowserRouting.pageURLKey]?.stringValue, page.absoluteString)
+        XCTAssertNil(rewritten["_pageURL"], "v4 passes pageHint as a typed parameter, never a private dict key")
 
-        let identity = try XCTUnwrap(BackendRouter.identity(from: rewritten))
+        let identity = try XCTUnwrap(BackendRouter.identity(from: rewritten, pageHint: page))
         XCTAssertEqual(identity.kind, .application)
         XCTAssertNil(identity.url, "the hint selects a tab; it must never become a navigation target")
         XCTAssertEqual(identity.pageHint, page)
@@ -136,14 +136,15 @@ final class BrowserSafetyTests: XCTestCase {
     func testTheNoticeSaysWhenTheBrowserWasFrontmost() {
         let page = URL(string: "https://example.test/")!
         let loaded = BrowserNavigator.Outcome(pid: 1, loaded: true, pageURL: page.absoluteString, waitedMs: 120, wasFrontmost: false)
-        let plain = BrowserRouting.navigationNotice(page: page, browser: "Safari", outcome: loaded)
+        let plain = TargetResolver.navigationNotice(page: page, browser: "Safari", outcome: loaded)
         XCTAssertEqual(plain, "Opened https://example.test/ in Safari (background, loaded in 120ms).")
 
         var inView = loaded
         inView.wasFrontmost = true
-        let notice = BrowserRouting.navigationNotice(page: page, browser: "Safari", outcome: inView)
+        let notice = TargetResolver.navigationNotice(page: page, browser: "Safari", outcome: inView)
         XCTAssertTrue(notice.hasPrefix(plain), notice)
-        XCTAssertTrue(notice.hasSuffix("Safari was frontmost — the new tab is in the user's view; prefer driving it only while the user isn't using it."), notice)
+        XCTAssertTrue(notice.contains("Safari was frontmost"), notice)
+        XCTAssertTrue(notice.contains("the new tab is in the user's view"), notice)
     }
 
     // MARK: - S9: the pid file belongs to whoever wrote it

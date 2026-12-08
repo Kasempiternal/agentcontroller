@@ -1,22 +1,18 @@
 import AppKit
 import Foundation
-import MCPServer
 import AccessibilityEngine
+import CoreJSON
+import MCPServer
 
 struct SystemTools {
     static func register(in registry: ToolRegistry) {
         registry.register(.init(
             name: "check_permissions",
-            description: "Check if AgentController has the required macOS permissions (Accessibility and Screen Recording)",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([:]),
-            ]),
+            description: "Check whether AgentController has Accessibility and Screen Recording permissions.",
+            inputSchema: ToolSchemas.object([:]),
             handler: { _ in
                 let ax = PermissionChecker.isAccessibilityGranted
                 let sr = PermissionChecker.isScreenRecordingGranted
-                // Name every missing grant, not just the first: fixing one and re-running
-                // only to be told about the other costs a round trip per permission.
                 var missing: [String] = []
                 if !ax {
                     missing.append("Grant Accessibility: System Settings > Privacy & Security > Accessibility > Enable AgentController")
@@ -35,11 +31,8 @@ struct SystemTools {
 
         registry.register(.init(
             name: "get_clipboard",
-            description: "Read the system clipboard's plain-text contents — verify that a copy/export action in the tested app actually produced the right text. NOTE: the clipboard is SYSTEM-WIDE shared state (the one thing background QA can't isolate); the user may have their own content there.",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([:]),
-            ]),
+            description: "Read the system clipboard's plain-text contents and change count.",
+            inputSchema: ToolSchemas.object([:]),
             handler: { _ in
                 let (text, changeCount) = await MainActor.run { () -> (String?, Int) in
                     let pb = NSPasteboard.general
@@ -55,14 +48,13 @@ struct SystemTools {
 
         registry.register(.init(
             name: "set_clipboard",
-            description: "Replace the system clipboard with the given plain text — stage content for a paste step (e.g. set_clipboard then send_shortcut Cmd+V into the tested app). NOTE: this OVERWRITES the user's clipboard (system-wide shared state); use get_clipboard first if their content needs restoring afterwards.",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "text": .object(["type": .string("string"), "description": .string("Text to place on the clipboard")]),
+            description: "Replace the system clipboard with plain text (overwrites shared clipboard state).",
+            inputSchema: ToolSchemas.object([
+                "text": .object([
+                    "type": .string("string"),
+                    "description": .string("Text to place on the clipboard"),
                 ]),
-                "required": .array([.string("text")]),
-            ]),
+            ], required: ["text"]),
             handler: { args in
                 guard let text = args?["text"]?.stringValue else {
                     throw ToolError.missingParameter("text")
@@ -80,11 +72,8 @@ struct SystemTools {
 
         registry.register(.init(
             name: "get_frontmost_app",
-            description: "Get information about the currently frontmost (active) macOS application",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([:]),
-            ]),
+            description: "Return name, bundleId, and pid of the currently frontmost application.",
+            inputSchema: ToolSchemas.object([:]),
             handler: { _ in
                 guard let app = await MainActor.run(body: { AppManager.frontmostApp() }) else {
                     return ToolResult.error("No frontmost application found")

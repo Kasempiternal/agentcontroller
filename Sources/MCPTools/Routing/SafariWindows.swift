@@ -307,6 +307,140 @@ enum SafariScripts {
         """
     }
 
+    /// Lists every open tab across all Safari windows without activating Safari.
+    /// Encodes fields with ASCII US (31) and records with ASCII RS (30).
+    static func listTabs(applicationID: String) -> String {
+        """
+        on run argv
+            tell application id "\(applicationID)"
+                set out to ""
+                set rs to character id 30
+                set us to character id 31
+                set wIdx to 0
+                repeat with w in (every window)
+                    set wid to id of w
+                    set curIdx to 0
+                    try
+                        set curIdx to index of current tab of w
+                    end try
+                    set tIdx to 0
+                    repeat with t in (every tab of w)
+                        set tTitle to ""
+                        set tURL to ""
+                        try
+                            set tTitle to name of t as text
+                        end try
+                        try
+                            set tURL to URL of t as text
+                        end try
+                        set isCur to "0"
+                        if (tIdx + 1) is curIdx then set isCur to "1"
+                        set out to out & (wid as text) & us & (wIdx as text) & us & (tIdx as text) & us & isCur & us & tTitle & us & tURL & rs
+                        set tIdx to tIdx + 1
+                    end repeat
+                    set wIdx to wIdx + 1
+                end repeat
+                return out
+            end tell
+        end run
+        """
+    }
+
+    /// Closes a matching Safari tab without activating Safari.
+    /// argv: [windowIndexOrEmpty (0-based), tabIndexOrEmpty (0-based), urlContainsOrEmpty]
+    static func closeTab(applicationID: String) -> String {
+        """
+        on run argv
+            set wArg to item 1 of argv
+            set tArg to item 2 of argv
+            set uArg to item 3 of argv
+            set us to character id 31
+            tell application id "\(applicationID)"
+                if tArg is not "" then
+                    set wNum to 1
+                    if wArg is not "" then set wNum to ((wArg as integer) + 1)
+                    set tNum to ((tArg as integer) + 1)
+                    set targetTab to tab tNum of window wNum
+                    set closedURL to ""
+                    try
+                        set closedURL to URL of targetTab as text
+                    end try
+                    close targetTab
+                    return "1" & us & closedURL
+                end if
+                if uArg is not "" then
+                    set wIdx to 0
+                    repeat with w in (every window)
+                        set matchesWindow to (wArg is "" or wIdx is (wArg as integer))
+                        if matchesWindow then
+                            repeat with t in (every tab of w)
+                                set tURL to ""
+                                try
+                                    set tURL to URL of t as text
+                                end try
+                                if tURL contains uArg then
+                                    close t
+                                    return "1" & us & tURL
+                                end if
+                            end repeat
+                        end if
+                        set wIdx to wIdx + 1
+                    end repeat
+                    return "0" & us
+                end if
+                return "0" & us
+            end tell
+        end run
+        """
+    }
+
+    struct TabInfo: Equatable, Sendable {
+        var windowID: Int
+        var windowIndex: Int
+        var tabIndex: Int
+        var title: String
+        var url: String
+        var active: Bool
+        var isAgentWindow: Bool
+    }
+
+    static func parseTabs(_ output: String, agentWindowID: Int?) -> [TabInfo] {
+        let recordSep = Character(UnicodeScalar(30))
+        let unitSep = Character(UnicodeScalar(31))
+        var tabs: [TabInfo] = []
+        for record in output.split(separator: recordSep, omittingEmptySubsequences: true) {
+            let fields = record.split(separator: unitSep, omittingEmptySubsequences: false).map(String.init)
+            guard fields.count >= 6,
+                  let wid = Int(fields[0].trimmingCharacters(in: .whitespacesAndNewlines)),
+                  let wIdx = Int(fields[1]),
+                  let tIdx = Int(fields[2]) else { continue }
+            let active = fields[3] == "1"
+            let title = fields[4]
+            let url = fields[5].trimmingCharacters(in: .newlines)
+            tabs.append(TabInfo(
+                windowID: wid,
+                windowIndex: wIdx,
+                tabIndex: tIdx,
+                title: title,
+                url: url,
+                active: active,
+                isAgentWindow: agentWindowID != nil && agentWindowID == wid
+            ))
+        }
+        return tabs
+    }
+
+    static func parseCloseTab(_ output: String) -> (closed: Int, url: String?) {
+        let unitSep = Character(UnicodeScalar(31))
+        let cleaned = output.trimmingCharacters(in: .newlines)
+        let parts = cleaned.split(separator: unitSep, maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        guard let first = parts.first, let count = Int(first.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return (0, nil)
+        }
+        let url = parts.count > 1 && !parts[1].isEmpty ? parts[1] : nil
+        return (count, url)
+    }
+
     static func parseWindowID(_ output: String) -> Int? {
         Int(output.trimmingCharacters(in: .whitespacesAndNewlines))
     }

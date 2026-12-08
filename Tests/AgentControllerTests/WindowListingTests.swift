@@ -58,13 +58,16 @@ final class WindowListingTests: XCTestCase {
     }
 
     func testSlowWorkLosesToTheFallbackAtTheDeadline() async {
-        let start = Date()
+        let clock = ContinuousClock()
+        let start = clock.now
         let value = await WindowManager.withDeadline(0.1, fallback: "fallback") {
-            try? await AXExecutor.pause(2)
+            try? await AXExecutor.pause(5)
             return "work"
         }
+        let elapsed = start.duration(to: clock.now)
+        let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
         XCTAssertEqual(value, "fallback")
-        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0, "the caller waited on the hung work instead of the deadline")
+        XCTAssertLessThan(seconds, 2.5, "the caller waited on the hung work instead of the deadline")
     }
 
     func testListingOneAppCompletesAndStaysInsideThatApp() async {

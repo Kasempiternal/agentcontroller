@@ -22,16 +22,17 @@ public struct CapabilityRecord: Equatable, Sendable {
             switch self {
             case .cdp:
                 return [
-                    "snapshot", "describe_screen", "click", "double_click", "type_text",
-                    "read_text", "read_all_text",
-                    "assert_visible", "assert_not_visible", "wait_for_element", "find_elements",
+                    "snapshot", "click", "double_click", "type_text",
+                    "read_text", "read_all_text", "scroll",
+                    "assert_visible", "assert_not_visible", "assert_value",
+                    "wait_for_element", "find_elements",
                     "screenshot_window", "screenshot_element", "screenshot_screen",
-                    "open_url", "run_app_code",
+                    "open_url", "run_app_code", "list_tabs", "close_tab",
                 ]
             case .blenderLab, .blenderWS:
-                return ["snapshot", "describe_screen", "click", "run_app_code"]
+                return ["snapshot", "click", "run_app_code"]
             case .iosSim:
-                return ["snapshot", "describe_screen", "click", "type_text"]
+                return ["snapshot", "click", "type_text"]
             case .webkit:
                 return WebKitRouter.supportedTools
             case .ax, .hid:
@@ -126,15 +127,16 @@ public struct CapabilityRecord: Equatable, Sendable {
     /// chosen backend does not support is refused with `unsupportedMessage` for web and
     /// simulator targets, and left to AX for Blender (whose window chrome AX does serve).
     public static let routableTools: Set<String> = [
-        "snapshot", "describe_screen",
+        "snapshot",
         "click", "double_click", "right_click", "type_text",
         "read_text", "read_all_text",
         "assert_visible", "assert_not_visible", "assert_value",
         "wait_for_element", "find_elements",
         "get_element_tree", "get_element_attributes", "get_focused_element",
         "screenshot_window", "screenshot_element", "screenshot_screen",
-        "scroll", "scroll_until_visible", "swipe", "drag_drop",
+        "scroll", "scroll_until_visible", "swipe",
         "send_shortcut", "open_url", "run_app_code",
+        "list_tabs", "close_tab",
     ]
 
     public func jsonValue() -> JSONValue {

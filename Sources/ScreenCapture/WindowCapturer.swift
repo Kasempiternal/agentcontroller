@@ -3,9 +3,10 @@ import ScreenCaptureKit
 import AppKit
 
 public struct WindowCapturer {
-    /// Default agent-friendly cap: a ~1400px longest side keeps base64 small while
-    /// staying legible. Callers may override with `maxLongestSide`.
-    public static let defaultMaxLongestSide = 1400
+    /// Default agent-friendly cap: 1280px longest side keeps base64 payloads lean while
+    /// preserving UI legibility. Callers may override with `maxLongestSide`.
+    public static let defaultMaxLongestSide = 1280
+    public static let defaultQuality: CGFloat = 0.75
 
     /// `scale` overrides the pixels-per-point factor; nil uses the display's backing
     /// scale, reduced as needed so the output lands at `maxLongestSide` without a CPU
@@ -17,54 +18,34 @@ public struct WindowCapturer {
         scale: CGFloat? = nil,
         maxLongestSide: Int? = defaultMaxLongestSide,
         format: ImageFormat = .jpeg,
-        quality: CGFloat = 0.7
+        quality: CGFloat = defaultQuality
     ) async throws -> (data: Data, mimeType: String) {
         try await ShareableContentCache.shared.withContent { content, isFresh in
             let window = try resolveWindow(
                 in: content, isFresh: isFresh, pid: pid, windowTitle: windowTitle, windowOrigin: windowOrigin
             )
-            let filter = SCContentFilter(desktopIndependentWindow: window)
-            let size = CaptureSizing.pixelSize(
+            return try await captureImage(
+                filter: SCContentFilter(desktopIndependentWindow: window),
                 points: window.frame.size,
-                backingScale: scale ?? CGFloat(filter.pointPixelScale),
-                maxLongestSide: maxLongestSide
+                sourceRect: nil,
+                scale: scale,
+                maxLongestSide: maxLongestSide,
+                format: format,
+                quality: quality,
+                windowContext: (title: window.title ?? "", onScreen: window.isOnScreen)
             )
-            let config = SCStreamConfiguration()
-            config.scalesToFit = true
-            config.width = size.width
-            config.height = size.height
-            config.showsCursor = false
-            config.captureResolution = .best
-
-            let image: CGImage
-            do {
-                image = try await capture(filter, config)
-            } catch CaptureError.permissionDenied {
-                throw CaptureError.permissionDenied
-            } catch {
-                throw CaptureError.surfaceUnavailable(
-                    title: window.title ?? "", onScreen: window.isOnScreen, underlying: error.localizedDescription
-                )
-            }
-            return try ImageEncoder.encode(image, maxLongestSide: maxLongestSide, format: format, quality: quality)
         }
     }
 
-    // A note for whoever reads the `catch` above and reaches for a fallback: the obvious
-    // one does not work. `SCContentFilter(display:including:[window])` DOES return an
-    // image for a window whose surface is gone — a blank white frame of exactly the right
-    // dimensions. Wiring it in would turn an honest error into a screenshot that passes
-    // every check an agent can make and shows nothing. Verified against a Safari window
-    // whose Space was inactive: `desktopIndependentWindow` failed, the display filter
-    // "succeeded", and the PNG was blank. There is no supported replacement either —
-    // `CGWindowListCreateImage` is unavailable from the macOS 15 SDK onward.
+    // Note: `SCContentFilter(display:including:[window])` returns a blank white frame for
+    // windows whose backing surface was dropped, so surfaceUnavailable errors must stay honest.
 
     public static func captureScreen(
         screenIndex: Int = 0,
         scale: CGFloat? = nil,
         maxLongestSide: Int? = defaultMaxLongestSide,
         format: ImageFormat = .jpeg,
-        quality: CGFloat = 0.7
+        quality: CGFloat = defaultQuality
     ) async throws -> (data: Data, mimeType: String) {
         try await ShareableContentCache.shared.withContent { content, _ in
             guard content.displays.indices.contains(screenIndex) else {
@@ -72,27 +53,21 @@ public struct WindowCapturer {
             }
 
             let display = content.displays[screenIndex]
-            let filter = SCContentFilter(display: display, excludingWindows: [])
-            let size = CaptureSizing.pixelSize(
+            return try await captureImage(
+                filter: SCContentFilter(display: display, excludingWindows: []),
                 points: CGSize(width: display.width, height: display.height),
-                backingScale: scale ?? CGFloat(filter.pointPixelScale),
-                maxLongestSide: maxLongestSide
+                sourceRect: nil,
+                scale: scale,
+                maxLongestSide: maxLongestSide,
+                format: format,
+                quality: quality,
+                windowContext: nil
             )
-            let config = SCStreamConfiguration()
-            config.width = size.width
-            config.height = size.height
-            config.showsCursor = false
-
-            let image = try await capture(filter, config)
-            return try ImageEncoder.encode(image, maxLongestSide: maxLongestSide, format: format, quality: quality)
         }
     }
 
     /// Captures a sub-rect of a *specific* window. `region` is in that window's local
-    /// coordinate space (top-left origin). `windowID`/`windowTitle`/`windowOrigin`
-    /// disambiguate which window to grab so the crop lines up for multi-window apps
-    /// (sheets, inspectors). `sourceRect` crops at capture time so no separate
-    /// decode/crop pass is needed.
+    /// coordinate space (top-left origin).
     public static func captureRegion(
         pid: pid_t,
         region: CGRect,
@@ -102,7 +77,7 @@ public struct WindowCapturer {
         windowOrigin: CGPoint? = nil,
         maxLongestSide: Int? = defaultMaxLongestSide,
         format: ImageFormat = .jpeg,
-        quality: CGFloat = 0.7
+        quality: CGFloat = defaultQuality
     ) async throws -> (data: Data, mimeType: String) {
         guard region.width > 0, region.height > 0 else { throw CaptureError.emptyRegion }
 
@@ -111,23 +86,60 @@ public struct WindowCapturer {
                 in: content, isFresh: isFresh, pid: pid,
                 windowID: windowID, windowTitle: windowTitle, windowOrigin: windowOrigin
             )
-            let filter = SCContentFilter(desktopIndependentWindow: window)
-            let size = CaptureSizing.pixelSize(
+            return try await captureImage(
+                filter: SCContentFilter(desktopIndependentWindow: window),
                 points: region.size,
-                backingScale: scale ?? CGFloat(filter.pointPixelScale),
-                maxLongestSide: maxLongestSide
+                sourceRect: region,
+                scale: scale,
+                maxLongestSide: maxLongestSide,
+                format: format,
+                quality: quality,
+                windowContext: (title: window.title ?? "", onScreen: window.isOnScreen)
             )
-            let config = SCStreamConfiguration()
-            config.scalesToFit = true
-            config.width = size.width
-            config.height = size.height
-            config.sourceRect = region
-            config.showsCursor = false
-            config.captureResolution = .best
-
-            let image = try await capture(filter, config)
-            return try ImageEncoder.encode(image, maxLongestSide: maxLongestSide, format: format, quality: quality)
         }
+    }
+
+    /// Unified capture + encode path shared by window, region, and screen captures so every
+    /// path applies `scalesToFit`, `.best` resolution, and consistent error classification.
+    private static func captureImage(
+        filter: SCContentFilter,
+        points: CGSize,
+        sourceRect: CGRect?,
+        scale: CGFloat?,
+        maxLongestSide: Int?,
+        format: ImageFormat,
+        quality: CGFloat,
+        windowContext: (title: String, onScreen: Bool)?
+    ) async throws -> (data: Data, mimeType: String) {
+        let size = CaptureSizing.pixelSize(
+            points: points,
+            backingScale: scale ?? CGFloat(filter.pointPixelScale),
+            maxLongestSide: maxLongestSide
+        )
+        let config = SCStreamConfiguration()
+        config.scalesToFit = true
+        config.width = size.width
+        config.height = size.height
+        if let sourceRect { config.sourceRect = sourceRect }
+        config.showsCursor = false
+        config.captureResolution = .best
+
+        let image: CGImage
+        do {
+            image = try await capture(filter, config)
+        } catch CaptureError.permissionDenied {
+            throw CaptureError.permissionDenied
+        } catch {
+            if let windowContext {
+                throw CaptureError.surfaceUnavailable(
+                    title: windowContext.title,
+                    onScreen: windowContext.onScreen,
+                    underlying: error.localizedDescription
+                )
+            }
+            throw error
+        }
+        return try ImageEncoder.encode(image, maxLongestSide: maxLongestSide, format: format, quality: quality)
     }
 
     /// One place that turns SCK's "user declined" into `.permissionDenied`, so a missing

@@ -1,7 +1,11 @@
+import CoreGraphics
 import Foundation
-import MCPServer
+import ImageIO
 import AccessibilityEngine
+import CoreJSON
+import MCPServer
 import PortOwnership
+import ScreenCapture
 
 /// Chrome DevTools Protocol backend. One session = one page target, keyed by the URL the
 /// agent named. Every session lives in the single headless Chromium this app owns (as its
@@ -100,9 +104,9 @@ actor WebCDPBackend {
         return identity.headless ? "headless:" + key : key
     }
 
-    func inspectAvailability() async -> (binary: String?, debugPort: UInt16?, attached: Bool) {
+    func inspectAvailability(forBundleId bundleId: String? = nil) async -> (binary: String?, debugPort: UInt16?, attached: Bool) {
         let binary = ChromeLauncher.findBinary()
-        if let port = await ChromeLauncher.findExistingDebugPort() {
+        if let port = await ChromeLauncher.findExistingDebugPort(forBundleId: bundleId) {
             return (binary, port, true)
         }
         if let owned = OwnedChromeRegistry.current, owned.isRunning {
@@ -114,13 +118,21 @@ actor WebCDPBackend {
     /// Close every socket and terminate the Chromium this app launched.
     func shutdown() async {
         for task in opening.values { task.cancel() }
+        let inflightLaunch = launching
         launching?.cancel()
+        launching = nil
+        _ = try? await inflightLaunch?.value
+        let keys = Array(sessions.keys)
         for connection in connections.values { await connection.close(reason: "shutdown") }
         opening.removeAll()
         connections.removeAll()
         sessions.removeAll()
         claimedTargets.removeAll()
         createdTargets.removeAll()
+        lastDriven.removeAll()
+        for key in keys {
+            await HandleRegistry.shared.evict(scope: .cdp(key))
+        }
         OwnedChromeRegistry.take()?.terminate()
     }
 
@@ -172,6 +184,7 @@ actor WebCDPBackend {
         if let session = sessions.removeValue(forKey: key) {
             claimedTargets.remove(session.targetId)
         }
+        Task { await HandleRegistry.shared.evict(scope: .cdp(key)) }
     }
 
     private func open(identity: TargetIdentity, reusing targetId: String?, newTab: Bool) async throws -> Session {
@@ -216,7 +229,9 @@ actor WebCDPBackend {
     /// gone the call fails, rather than quietly opening in the private headless Chromium, which
     /// has none of the user's logins.
     private func endpoint(for identity: TargetIdentity) async throws -> (port: UInt16, attached: Bool) {
-        guard let pinned = identity.attachedPort else { return try await endpoint(isolated: identity.headless) }
+        guard let pinned = identity.attachedPort else {
+            return try await endpoint(isolated: identity.headless, bundleId: identity.bundleHint)
+        }
         guard await SocketProbe.connectAsync(port: pinned, timeoutMs: 300) else {
             throw ToolError.actionFailed("Chrome's debug port \(pinned) stopped answering, so nothing was opened. Retry the call; if Chrome was restarted without its debug port, the page will open through Chrome normally.")
         }
@@ -232,9 +247,11 @@ actor WebCDPBackend {
     /// `isolated` is an explicit `headless:true`: the page must not be loaded into whatever
     /// Chrome the user happens to have open with a debug port, so only the private headless
     /// Chromium this app owns is ever used. Without it, a user's Chrome is attached to when
-    /// one is reachable.
-    private func endpoint(isolated: Bool) async throws -> (port: UInt16, attached: Bool) {
-        if !isolated, let port = await ChromeLauncher.findExistingDebugPort() { return (port, true) }
+    /// one is reachable (matching `bundleId` when a specific Chromium browser was named).
+    private func endpoint(isolated: Bool, bundleId: String?) async throws -> (port: UInt16, attached: Bool) {
+        if !isolated, let port = await ChromeLauncher.findExistingDebugPort(forBundleId: bundleId) {
+            return (port, true)
+        }
         guard ChromeLauncher.findBinary() != nil else {
             throw ToolError.actionFailed("No Chromium browser found. Install Chrome/Chromium/Edge, or launch Chrome with --remote-debugging-port=9222 to attach to a user session.")
         }
@@ -314,22 +331,34 @@ actor WebCDPBackend {
     /// tabs are never counted and never closed.
     static let maxCreatedTabs = 6
 
-    /// Before opening a tab in a user's Chrome: close the least recently used tabs this server
-    /// opened there, with their sessions, until there is room. Never a tab whose page is
-    /// visible: the user may have started working in a tab an agent opened.
+    /// Before opening a tab in a user's Chrome: close orphaned or least recently used tabs this
+    /// server opened there until there is room. Never closes a visible tab or any user-owned tab.
     private func closeSurplusCreatedTabs(port: UInt16, open pages: [ChromeLauncher.PageTarget]) async {
         let openIDs = Set(pages.map(\.id))
-        createdTargets.formIntersection(openIDs)  // a tab the user closed is not ours to count
-        let ours = sessions.values
-            .filter { $0.port == port && $0.attached && createdTargets.contains($0.targetId) }
-            .sorted { $0.lastUsed < $1.lastUsed }
-        var count = ours.count
-        for session in ours where count >= Self.maxCreatedTabs {
+        createdTargets.formIntersection(openIDs)
+        let activeSessionsByTarget = Dictionary(
+            uniqueKeysWithValues: sessions.values
+                .filter { $0.port == port && $0.attached && createdTargets.contains($0.targetId) }
+                .map { ($0.targetId, $0) }
+        )
+        let orphanedIDs = pages.map(\.id).filter { createdTargets.contains($0) && activeSessionsByTarget[$0] == nil }
+        var totalOurs = orphanedIDs.count + activeSessionsByTarget.count
+
+        // Close orphaned server-created tabs first (sessions previously dropped on disconnect).
+        for targetId in orphanedIDs where totalOurs >= Self.maxCreatedTabs {
+            createdTargets.remove(targetId)
+            claimedTargets.remove(targetId)
+            await ChromeLauncher.closePage(port: port, id: targetId)
+            totalOurs -= 1
+        }
+
+        let ours = activeSessionsByTarget.values.sorted { $0.lastUsed < $1.lastUsed }
+        for session in ours where totalOurs >= Self.maxCreatedTabs {
             if let connection = connections[session.key], await Self.isVisible(connection) { continue }
             forget(session.key)
             createdTargets.remove(session.targetId)
             await ChromeLauncher.closePage(port: port, id: session.targetId)
-            count -= 1
+            totalOurs -= 1
         }
     }
 
@@ -341,9 +370,11 @@ actor WebCDPBackend {
         return result["result"]?["value"]?.stringValue == "visible"
     }
 
+    /// Evicts only sessions belonging to the owned headless Chromium, never attached user tabs.
     private func evictIfNeeded(port: UInt16) async throws {
-        guard sessions.count >= Self.maxOwnedSessions,
-              let oldest = sessions.values.min(by: { $0.lastUsed < $1.lastUsed }) else { return }
+        let owned = sessions.values.filter { !$0.attached }
+        guard owned.count >= Self.maxOwnedSessions,
+              let oldest = owned.min(by: { $0.lastUsed < $1.lastUsed }) else { return }
         forget(oldest.key)
         await ChromeLauncher.closePage(port: port, id: oldest.targetId)
     }
@@ -526,21 +557,18 @@ actor WebCDPBackend {
     /// the normal case, not an error.
     func query(
         identity: TargetIdentity,
-        selector: CDPSelector,
+        selector: WebSelector,
         expect: Presence,
         timeout: TimeInterval,
         pollInterval: TimeInterval
     ) async throws -> QueryOutcome {
-        let started = Date()
-        while true {
-            var outcome = try await perform(identity) { connection, session -> QueryOutcome in
-                let document = try await documentId(connection)
-                var refs = try await axRefs(connection, session: session, document: document, interactiveOnly: false)
+        let result = try await Polling.until(timeout: timeout, interval: pollInterval) {
+            let outcome = try await self.perform(identity) { connection, session -> QueryOutcome in
+                let document = try await self.documentId(connection)
+                var refs = try await self.axRefs(connection, session: session, document: document, interactiveOnly: false)
                 var identified: Set<Int>?
                 if let identifier = selector.identifier {
-                    identified = try await backendNodeIds(forIdentifier: identifier, connection: connection)
-                    // The element exists in the DOM even where the AX tree drops it (an
-                    // ignored wrapper div); it still counts as found.
+                    identified = try await self.backendNodeIds(forIdentifier: identifier, connection: connection)
                     let known = Set(refs.compactMap { ref -> Int? in
                         if case .cdp(_, _, let id, _, _) = ref { return id } else { return nil }
                     })
@@ -549,16 +577,35 @@ actor WebCDPBackend {
                     }
                 }
                 let matched = selector.select(refs, identifiedNodes: identified)
-                return QueryOutcome(refs: refs, matched: matched, key: session.key, satisfied: false, elapsed: 0)
+                let satisfied = expect == .present ? !matched.isEmpty : matched.isEmpty
+                return QueryOutcome(refs: refs, matched: matched, key: session.key, satisfied: satisfied, elapsed: 0)
             }
-            outcome.elapsed = Date().timeIntervalSince(started)
-            outcome.satisfied = expect == .present ? !outcome.matched.isEmpty : outcome.matched.isEmpty
-            if outcome.satisfied || outcome.elapsed >= timeout { return outcome }
-            // Not Task.sleep(for: .seconds(…)): the Duration conversion traps past ~1.7e20s,
-            // and both numbers are the agent's (`timeout`/`pollInterval: 1e300` crashed the
-            // server). `pause` caps the interval.
-            try await AXExecutor.pause(min(pollInterval, max(timeout - outcome.elapsed, 0.05)))
+            return (outcome, outcome.satisfied)
         }
+        var outcome = result.value
+        outcome.satisfied = result.satisfied
+        outcome.elapsed = result.elapsed
+        return outcome
+    }
+
+    /// Resolve a single matching ref on `identity` by selector (for selector-based click,
+    /// double_click, type_text, read_text, assert_value, and screenshot_element without a prior snapshot).
+    func resolveSelector(
+        identity: TargetIdentity,
+        selector: WebSelector,
+        timeout: TimeInterval = 0
+    ) async throws -> RoutedRef {
+        let outcome = try await query(
+            identity: identity,
+            selector: selector,
+            expect: .present,
+            timeout: timeout,
+            pollInterval: 0.25
+        )
+        guard outcome.satisfied, let first = outcome.matched.first else {
+            throw Refusal(message: "No web element matched \(selector.summary)")
+        }
+        return outcome.refs[first]
     }
 
     private func backendNodeIds(forIdentifier identifier: String, connection: CDPConnection) async throws -> Set<Int> {
@@ -626,11 +673,21 @@ actor WebCDPBackend {
         )
     }
 
-    /// Focus, select the existing content, then insert the text through the input
-    /// pipeline. Assigning `this.value` skips it: React-style controlled inputs track
-    /// value through input events and reset the field on the next render.
-    func typeText(ref: RoutedRef, text: String) async throws {
-        guard case .cdp(let key, let document, let backendNodeId, _, _) = ref else {
+    /// Direct viewport coordinate click on a CDP page.
+    func click(identity: TargetIdentity, point: CDPPoint, clickCount: Int = 1) async throws {
+        try await perform(identity) { connection, _ in
+            try await mouse(connection, "mouseMoved", point, button: "none", buttons: 0, clickCount: 0)
+            for press in 1...max(clickCount, 1) {
+                try await mouse(connection, "mousePressed", point, button: "left", buttons: 1, clickCount: press)
+                try await mouse(connection, "mouseReleased", point, button: "left", buttons: 0, clickCount: press)
+            }
+        }
+    }
+
+    /// Focus, select existing content (or place caret at end when `append` is true), then insert
+    /// text through the browser input pipeline.
+    func typeText(ref: RoutedRef, text: String, append: Bool = false) async throws {
+        guard case .cdp(let key, let document, let backendNodeId, _, let label) = ref else {
             throw ToolError.actionFailed("Not a CDP element")
         }
         try await perform(ref: key) { connection in
@@ -640,22 +697,16 @@ actor WebCDPBackend {
                 method: "Runtime.callFunctionOn",
                 params: .object([
                     "objectId": .string(objectId),
-                    "functionDeclaration": .string(
-                        """
-                        function(){
-                          this.focus();
-                          if ('value' in this && typeof this.select === 'function') { this.select(); }
-                          else { const r = document.createRange(); r.selectNodeContents(this); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); }
-                        }
-                        """
-                    ),
+                    "functionDeclaration": .string(WebJS.prepareTypingFunction(append: append)),
                     "returnByValue": .bool(true),
                 ])
             )
             try Self.throwIfException(focused)
+            guard focused["result"]?["value"]?.boolValue == true else {
+                throw Refusal(message: "Could not focus '\(label)' for typing (it may be disabled, hidden, or non-editable).")
+            }
             if text.isEmpty {
-                // insertText("") is a no-op in Chrome; deleting the selection is how a
-                // field is cleared.
+                guard !append else { return }
                 for type in ["rawKeyDown", "keyUp"] {
                     _ = try await connection.send(
                         method: "Input.dispatchKeyEvent",
@@ -680,19 +731,119 @@ actor WebCDPBackend {
                 method: "Runtime.callFunctionOn",
                 params: .object([
                     "objectId": .string(objectId),
-                    "functionDeclaration": .string(
-                        "function(){ return this.value !== undefined ? String(this.value) : (this.innerText || this.textContent || ''); }"
-                    ),
+                    "functionDeclaration": .string(WebJS.readElementFunction),
                     "returnByValue": .bool(true),
                 ])
             )
+            try Self.throwIfException(result)
             return result["result"]?["value"]?.stringValue ?? label
+        }
+    }
+
+    func readState(ref: RoutedRef) async throws -> ValueAssertion.Observed {
+        guard case .cdp(let key, let document, let backendNodeId, _, let label) = ref else {
+            throw ToolError.actionFailed("Not a CDP element")
+        }
+        return try await perform(ref: key) { connection in
+            let objectId = try await resolve(connection, backendNodeId: backendNodeId)
+            try await requireDocument(document, connection)
+            let result = try await connection.send(
+                method: "Runtime.callFunctionOn",
+                params: .object([
+                    "objectId": .string(objectId),
+                    "functionDeclaration": .string(WebJS.readElementStateFunction),
+                    "returnByValue": .bool(true),
+                ])
+            )
+            try Self.throwIfException(result)
+            let obj = result["result"]?["value"]
+            return ValueAssertion.Observed(
+                value: obj?["value"]?.stringValue ?? label,
+                enabled: obj?["enabled"]?.boolValue ?? true,
+                focused: obj?["focused"]?.boolValue ?? false,
+                checked: obj?["checked"]?.boolValue
+            )
+        }
+    }
+
+    func scroll(identity: TargetIdentity, deltaX: Double, deltaY: Double, ref: RoutedRef? = nil) async throws -> (x: Double, y: Double) {
+        let dx = -deltaX
+        let dy = -deltaY
+        if let ref, case .cdp(let key, let document, let backendNodeId, _, _) = ref {
+            return try await perform(ref: key) { connection in
+                let objectId = try await resolve(connection, backendNodeId: backendNodeId)
+                try await requireDocument(document, connection)
+                let fn = """
+                function(dx, dy) {
+                  let el = this;
+                  while (el && el !== document.body && el !== document.documentElement) {
+                    const s = getComputedStyle(el);
+                    const canY = (s.overflowY === 'auto' || s.overflowY === 'scroll') && el.scrollHeight > el.clientHeight;
+                    const canX = (s.overflowX === 'auto' || s.overflowX === 'scroll') && el.scrollWidth > el.clientWidth;
+                    if (canY || canX) {
+                      el.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+                      return { x: el.scrollLeft, y: el.scrollTop };
+                    }
+                    el = el.parentElement;
+                  }
+                  window.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+                  return { x: window.scrollX, y: window.scrollY };
+                }
+                """
+                let result = try await connection.send(
+                    method: "Runtime.callFunctionOn",
+                    params: .object([
+                        "objectId": .string(objectId),
+                        "functionDeclaration": .string(fn),
+                        "arguments": .array([.object(["value": .double(dx)]), .object(["value": .double(dy)])]),
+                        "returnByValue": .bool(true),
+                    ])
+                )
+                try Self.throwIfException(result)
+                let val = result["result"]?["value"]
+                return (val?["x"]?.doubleValue ?? 0, val?["y"]?.doubleValue ?? 0)
+            }
+        }
+        return try await perform(identity) { connection, _ in
+            let expr = "(() => { window.scrollBy({ left: \(dx), top: \(dy), behavior: 'instant' }); return { x: window.scrollX, y: window.scrollY }; })()"
+            let result = try await connection.send(
+                method: "Runtime.evaluate",
+                params: .object(["expression": .string(expr), "returnByValue": .bool(true)])
+            )
+            try Self.throwIfException(result)
+            let val = result["result"]?["value"]
+            return (val?["x"]?.doubleValue ?? 0, val?["y"]?.doubleValue ?? 0)
         }
     }
 
     func readAllText(identity: TargetIdentity) async throws -> String {
         let result = try await evaluate(identity: identity, expression: "document.body ? document.body.innerText : ''")
         return result["result"]?["value"]?.stringValue ?? ""
+    }
+
+    func existingSessionURL(identity: TargetIdentity) async -> String? {
+        let key = await routedKey(for: identity)
+        return sessions[key]?.browserURL
+    }
+
+    func currentPageURL(identity: TargetIdentity) async throws -> String {
+        try await perform(identity) { connection, session in
+            let live = try await self.currentURL(connection)
+            return live.isEmpty ? session.browserURL : live
+        }
+    }
+
+    /// Execute arbitrary JS via the unified async wrapper (supporting `return`, top-level `await`,
+    /// full JS stack traces, and unwrapped values).
+    func evaluateWrapped(identity: TargetIdentity, code: String, asStatements: Bool) async throws -> JSONValue {
+        let expr = WebJS.cdpExpression(for: code, asStatements: asStatements)
+        let raw = try await evaluate(identity: identity, expression: expr)
+        guard let text = raw["result"]?["value"]?.stringValue,
+              let data = text.data(using: .utf8),
+              let parsed = JSONValue(jsonData: data) else {
+            return raw["result"]?["value"] ?? .null
+        }
+        return parsed
     }
 
     private func resolve(_ connection: CDPConnection, backendNodeId: Int) async throws -> String {
@@ -722,21 +873,98 @@ actor WebCDPBackend {
         }
     }
 
-    func screenshot(identity: TargetIdentity) async throws -> Data {
-        try await perform(identity) { connection, _ in
-            let result = try await connection.send(
-                method: "Page.captureScreenshot",
-                params: .object([
-                    "format": .string("jpeg"),
-                    "quality": .int(70),
-                ]),
-                timeout: 30
-            )
-            guard let b64 = result["data"]?.stringValue, let data = Data(base64Encoded: b64) else {
-                throw ToolError.actionFailed("Page.captureScreenshot returned no data")
-            }
-            return data
+    /// Capture the page or a clipped element losslessly as PNG, then run `ImageEncoder` once
+    /// (eliminating double-lossy JPEG re-encoding). Supports `fullPage: true`.
+    func screenshotImage(
+        identity: TargetIdentity,
+        fullPage: Bool = false,
+        clip: CGRect? = nil
+    ) async throws -> CGImage {
+        let pngData: Data = try await perform(identity) { connection, _ in
+            try await capturePNG(connection: connection, fullPage: fullPage, clip: clip)
         }
+        guard let source = CGImageSourceCreateWithData(pngData as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw ToolError.actionFailed("Could not decode PNG returned by Page.captureScreenshot")
+        }
+        return image
+    }
+
+    func screenshotElementImage(ref: RoutedRef) async throws -> CGImage {
+        guard case .cdp(let key, let document, let backendNodeId, _, _) = ref else {
+            throw ToolError.actionFailed("Not a CDP element")
+        }
+        let pngData: Data = try await perform(ref: key) { connection in
+            let node = JSONValue.object(["backendNodeId": .int(backendNodeId)])
+            _ = try await connection.send(method: "DOM.scrollIntoViewIfNeeded", params: node)
+            let quads = try await connection.send(method: "DOM.getContentQuads", params: node)
+            let metrics = try await connection.send(method: "Page.getLayoutMetrics")
+            let viewport = CDPGeometry.viewport(from: metrics)
+            guard let bounds = CDPGeometry.boundingRect(quads: CDPGeometry.quads(from: quads), viewport: viewport),
+                  bounds.width >= 1, bounds.height >= 1 else {
+                throw Refusal(message: "The element lies outside the viewport or has no visible area, so there is nothing to crop.")
+            }
+            try await requireDocument(document, connection)
+            return try await capturePNG(connection: connection, fullPage: false, clip: bounds)
+        }
+        guard let source = CGImageSourceCreateWithData(pngData as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw ToolError.actionFailed("Could not decode element PNG returned by Page.captureScreenshot")
+        }
+        return image
+    }
+
+    private func capturePNG(connection: CDPConnection, fullPage: Bool, clip: CGRect?) async throws -> Data {
+        var params: [String: JSONValue] = ["format": .string("png")]
+        if fullPage && clip == nil {
+            params["captureBeyondViewport"] = .bool(true)
+        }
+        if let clip {
+            params["clip"] = .object([
+                "x": .double(Double(clip.origin.x)),
+                "y": .double(Double(clip.origin.y)),
+                "width": .double(Double(clip.size.width)),
+                "height": .double(Double(clip.size.height)),
+                "scale": .double(1),
+            ])
+        }
+        let result = try await connection.send(
+            method: "Page.captureScreenshot",
+            params: .object(params),
+            timeout: 30
+        )
+        guard let b64 = result["data"]?.stringValue, let data = Data(base64Encoded: b64) else {
+            throw ToolError.actionFailed("Page.captureScreenshot returned no data")
+        }
+        return data
+    }
+
+    /// List open tabs on a CDP debug port (attached user Chrome or owned headless Chromium).
+    func listTabs(port: UInt16) async throws -> [ChromeLauncher.PageTarget] {
+        try await ChromeLauncher.listPages(port: port)
+    }
+
+    /// Close a matching tab on a CDP debug port and clean up any tracked session/handles.
+    func closeTab(port: UInt16, tabIndex: Int?, urlContains: String?) async throws -> (closed: Int, url: String?) {
+        let pages = try await ChromeLauncher.listPages(port: port)
+        var target: ChromeLauncher.PageTarget?
+        if let tabIndex {
+            guard pages.indices.contains(tabIndex) else { return (0, nil) }
+            target = pages[tabIndex]
+        } else if let needle = urlContains, !needle.isEmpty {
+            target = pages.first { $0.url.localizedCaseInsensitiveContains(needle) }
+        } else {
+            throw ToolError.missingParameter("tabIndex or urlContains")
+        }
+        guard let target else { return (0, nil) }
+        for (key, session) in sessions where session.targetId == target.id && session.port == port {
+            forget(key)
+            await HandleRegistry.shared.evict(scope: .cdp(key))
+        }
+        createdTargets.remove(target.id)
+        claimedTargets.remove(target.id)
+        await ChromeLauncher.closePage(port: port, id: target.id)
+        return (1, target.url)
     }
 
     /// open_url on the private Chromium: go to the page unless it is already there.
@@ -787,6 +1015,20 @@ enum CDPGeometry {
             let bottom = viewport.height > 0 ? min(ys.max() ?? 0, viewport.height) : (ys.max() ?? 0)
             guard right - left > 1, bottom - top > 1 else { continue }
             return CDPPoint(x: (left + right) / 2, y: (top + bottom) / 2)
+        }
+        return nil
+    }
+
+    static func boundingRect(quads: [[Double]], viewport: (width: Double, height: Double)) -> CGRect? {
+        for quad in quads where quad.count == 8 {
+            let xs = stride(from: 0, to: 8, by: 2).map { quad[$0] }
+            let ys = stride(from: 1, to: 8, by: 2).map { quad[$0] }
+            let left = max(xs.min() ?? 0, 0)
+            let top = max(ys.min() ?? 0, 0)
+            let right = viewport.width > 0 ? min(xs.max() ?? 0, viewport.width) : (xs.max() ?? 0)
+            let bottom = viewport.height > 0 ? min(ys.max() ?? 0, viewport.height) : (ys.max() ?? 0)
+            guard right - left >= 1, bottom - top >= 1 else { continue }
+            return CGRect(x: left, y: top, width: right - left, height: bottom - top)
         }
         return nil
     }
@@ -866,83 +1108,6 @@ enum CDPNavigation {
 
     private static func effectivePort(_ parts: URLComponents) -> Int? {
         parts.port ?? (parts.scheme?.lowercased() == "https" ? 443 : parts.scheme?.lowercased() == "http" ? 80 : nil)
-    }
-}
-
-/// What `assert_visible`, `wait_for_element` and `find_elements` look for on a web page.
-struct CDPSelector: Equatable {
-    var role: String?
-    var identifier: String?
-    var exactText: [String] = []
-    var containsText: [String] = []
-    var index: Int?
-
-    /// Selector keys the AX tools accept that a CDP element ref cannot answer. Failing
-    /// loudly beats ignoring one and reporting a pass for the wrong element.
-    static let unsupportedKeys = ["value"]
-
-    var isEmpty: Bool {
-        role == nil && identifier == nil && exactText.isEmpty && containsText.isEmpty
-    }
-
-    var summary: String {
-        var parts: [String] = []
-        if let role { parts.append("role=\(role)") }
-        if let identifier { parts.append("identifier=\(identifier)") }
-        parts += exactText.map { "text=\($0)" }
-        parts += containsText.map { "text~\($0)" }
-        return parts.isEmpty ? "(any element)" : parts.joined(separator: ", ")
-    }
-
-    static func parse(_ arguments: JSONValue?) throws -> CDPSelector {
-        for key in unsupportedKeys where arguments?[key] != nil {
-            throw ToolError.invalidParameter("\(key) is not supported on web pages — use labelContains, role or identifier")
-        }
-        func text(_ key: String) -> String? {
-            guard let value = arguments?[key]?.stringValue, !value.isEmpty else { return nil }
-            return value
-        }
-        var selector = CDPSelector()
-        selector.role = text("role")
-        selector.identifier = text("identifier")
-        selector.exactText = ["title", "description"].compactMap(text)
-        selector.containsText = ["titleContains", "descriptionContains", "labelContains"].compactMap(text)
-        selector.index = arguments?["index"]?.intValue
-        return selector
-    }
-
-    /// Chrome reports "textbox"/"radio"; AX callers say AXTextField/AXRadioButton.
-    static func normalizedRole(_ role: String) -> String {
-        var value = role.lowercased()
-        if value.hasPrefix("ax") { value = String(value.dropFirst(2)) }
-        let aliases = ["textfield": "textbox", "searchfield": "searchbox", "radiobutton": "radio"]
-        return aliases[value] ?? value
-    }
-
-    /// Indices of the refs that satisfy every criterion, in snapshot order. `identifiedNodes`
-    /// is the set of DOM nodes carrying the requested identifier; nil when none was asked for.
-    func select(_ refs: [RoutedRef], identifiedNodes: Set<Int>?) -> [Int] {
-        var hits: [Int] = []
-        for (position, ref) in refs.enumerated() {
-            guard case .cdp(_, _, let node, let refRole, let label) = ref else { continue }
-            if let role, Self.normalizedRole(role) != Self.normalizedRole(refRole) { continue }
-            if let identifiedNodes, !identifiedNodes.contains(node) { continue }
-            if exactText.contains(where: { $0.caseInsensitiveCompare(label) != .orderedSame }) { continue }
-            if containsText.contains(where: { !label.localizedCaseInsensitiveContains($0) }) { continue }
-            hits.append(position)
-        }
-        guard let index else { return hits }
-        return hits.indices.contains(index) ? [hits[index]] : []
-    }
-
-    static func cssSelector(forIdentifier identifier: String) -> String {
-        let quoted = identifier
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\n", with: "\\a ")
-        return ["id", "data-testid", "data-test-id", "data-test", "name"]
-            .map { "[\($0)=\"\(quoted)\"]" }
-            .joined(separator: ",")
     }
 }
 

@@ -192,14 +192,15 @@ actor CDPConnection {
         guard let text = String(data: try JSONEncoder().encode(envelope), encoding: .utf8) else {
             throw CDPError.remote("could not encode \(method)")
         }
+        let safeTimeout = timeout.isFinite ? min(max(timeout, 0.05), 300) : 15
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<JSONValue, Error>) in
                 // Registered before the frame leaves, so a response can never beat its waiter.
                 pending[id] = Pending(
                     continuation: continuation,
                     timer: Task {
-                        try? await Task.sleep(for: .seconds(timeout))
-                        self.settle(id, .failure(CDPError.timeout(method: method, seconds: timeout)))
+                        try? await Task.sleep(for: .seconds(safeTimeout))
+                        self.settle(id, .failure(CDPError.timeout(method: method, seconds: safeTimeout)))
                     }
                 )
                 Task {
@@ -230,19 +231,29 @@ actor CDPConnection {
         waiter.continuation?.resume(returning: false)
     }
 
-    /// True if the event fired, false on timeout or a closed socket.
+    /// True if the event fired, false on timeout, cancellation, or a closed socket.
     func awaitEvent(_ token: UInt64, timeout: TimeInterval) async -> Bool {
         guard let waiter = eventWaiters[token] else { return false }
         if waiter.fired {
             eventWaiters[token] = nil
             return true
         }
-        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-            eventWaiters[token]?.continuation = continuation
-            eventWaiters[token]?.timer = Task {
-                try? await Task.sleep(for: .seconds(timeout))
-                self.disarmEvent(token)
+        let safeTimeout = timeout.isFinite ? min(max(timeout, 0), 300) : 0
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    eventWaiters.removeValue(forKey: token)
+                    continuation.resume(returning: false)
+                    return
+                }
+                eventWaiters[token]?.continuation = continuation
+                eventWaiters[token]?.timer = Task {
+                    try? await Task.sleep(for: .seconds(safeTimeout))
+                    self.disarmEvent(token)
+                }
             }
+        } onCancel: {
+            Task { await self.disarmEvent(token) }
         }
     }
 
@@ -319,32 +330,9 @@ actor CDPConnection {
 }
 
 extension JSONValue {
-    /// Foundation's native parser, then a structural copy. JSONValue's Codable init probes
-    /// five types per value and throws on four of them — measured 6.4s for one 19 MB
-    /// `Accessibility.getFullAXTree` frame, against well under a second this way.
+    /// Foundation's native parser + `CoreJSON`'s `JSONValue(foundationObject:)`.
     init?(jsonData data: Data) {
         guard let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { return nil }
-        self.init(foundation: object)
-    }
-
-    init(foundation object: Any) {
-        switch object {
-        case let string as String:
-            self = .string(string)
-        case let number as NSNumber:
-            if CFGetTypeID(number) == CFBooleanGetTypeID() {
-                self = .bool(number.boolValue)
-            } else if CFNumberIsFloatType(number) {
-                self = .double(number.doubleValue)
-            } else {
-                self = .int(number.intValue)
-            }
-        case let array as [Any]:
-            self = .array(array.map { JSONValue(foundation: $0) })
-        case let dictionary as [String: Any]:
-            self = .object(dictionary.mapValues { JSONValue(foundation: $0) })
-        default:
-            self = .null
-        }
+        self.init(foundationObject: object)
     }
 }

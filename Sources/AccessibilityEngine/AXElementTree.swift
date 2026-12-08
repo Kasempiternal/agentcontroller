@@ -1,5 +1,5 @@
 import Foundation
-import MCPServer
+import CoreJSON
 import ApplicationServices
 
 public enum AXTreeDetail: String {

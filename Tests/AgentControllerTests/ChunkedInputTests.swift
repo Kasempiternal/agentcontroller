@@ -93,7 +93,10 @@ final class ChunkedInputTests: XCTestCase {
                 return chunk
             }
         }
-        try await Task.sleep(for: .milliseconds(100))
+        for _ in 0..<200 where log.chunks.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(log.chunks.isEmpty, "chunked delivery never started before cancel")
         task.cancel()
         do {
             _ = try await task.value

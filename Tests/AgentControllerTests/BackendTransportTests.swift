@@ -389,7 +389,7 @@ final class BackendTransportTests: XCTestCase {
     // MARK: - Handle store / capability bookkeeping
 
     func testReplacingWithZeroRefsRetiresThePreviousIds() async {
-        let store = RoutedHandleStore()
+        let store = HandleRegistry()
         let scope = RoutedScope.cdp("https://zero-refs.test/\(UUID().uuidString)")
         let other = RoutedScope.cdp("https://other.test/\(UUID().uuidString)")
         let ref = RoutedRef.cdp(sessionKey: "a", document: "d", backendNodeId: 1, role: "button", label: "x")
@@ -403,7 +403,9 @@ final class BackendTransportTests: XCTestCase {
         XCTAssertTrue(none.isEmpty)
         let afterMine = await store.resolve(mineIDs[0])
         let afterTheirs = await store.resolve(theirIDs[0])
+        let retired = await store.isRetiredRouted(mineIDs[0])
         XCTAssertNil(afterMine, "an emptied page must not keep serving its old ids")
+        XCTAssertTrue(retired, "evicted ids must be marked retired for consistent stale errors")
         XCTAssertNotNil(afterTheirs, "another session's ids are untouched")
     }
 
@@ -420,9 +422,11 @@ final class BackendTransportTests: XCTestCase {
     func testUnsupportedToolsAreNotClaimedAndGetAnActionableMessage() {
         let web = CapabilityRecord(target: "https://x.test", backend: .cdp, reason: "")
         XCTAssertTrue(web.handles(tool: "snapshot"))
-        XCTAssertFalse(web.handles(tool: "scroll"))
-        XCTAssertFalse(web.handles(tool: "drag_drop"))
-        let message = CapabilityRecord.unsupportedMessage(tool: "scroll", backend: .cdp)
+        XCTAssertTrue(web.handles(tool: "scroll"))
+        XCTAssertTrue(web.handles(tool: "assert_value"))
+        XCTAssertFalse(web.handles(tool: "swipe"))
+        XCTAssertFalse(web.handles(tool: "navigate_menu"))
+        let message = CapabilityRecord.unsupportedMessage(tool: "swipe", backend: .cdp)
         XCTAssertTrue(message.contains("not supported on web targets"), message)
         XCTAssertTrue(message.contains("run_app_code"), message)
         let blender = CapabilityRecord(target: "Blender", backend: .blenderLab, reason: "")

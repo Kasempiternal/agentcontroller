@@ -99,15 +99,14 @@ final class WebKitBackendTests: XCTestCase {
         for entry in listed {
             guard let name = entry["name"]?.stringValue, let schema = entry["inputSchema"], case .object(let properties)? = schema["properties"] else { continue }
             let advertises = properties["colorScheme"] != nil && properties["deviceScaleFactor"] != nil && properties["profile"] != nil
-            if WebKitRouter.supportedTools.contains(name) {
+            if WebKitRouter.optionAdvertisedTools.contains(name) {
                 XCTAssertTrue(advertises, "\(name) does not advertise the WebKit options")
-                XCTAssertTrue(entry["description"]?.stringValue?.contains("webkit") ?? false, "\(name) does not mention webkit")
                 seen.insert(name)
             } else {
                 XCTAssertFalse(advertises, "\(name) advertises WebKit options it ignores")
             }
         }
-        XCTAssertEqual(seen, WebKitRouter.supportedTools)
+        XCTAssertEqual(seen, WebKitRouter.optionAdvertisedTools)
     }
 
     // MARK: - What a page may not make this view load

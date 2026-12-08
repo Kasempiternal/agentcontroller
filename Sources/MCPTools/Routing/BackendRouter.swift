@@ -1,39 +1,59 @@
 import Foundation
-import ImageIO
+import CoreJSON
 import MCPServer
 import ScreenCapture
 
-/// The caller asked for something this backend cannot do (a tool it lacks, a missing
-/// elementId, consent not yet given). Nothing about the backend itself is in doubt.
-private struct Refusal: Error, LocalizedError {
-    let message: String
-    var errorDescription: String? { message }
-}
-
-/// Dispatch snapshot/click/type/… onto the backend the probe selected.
-/// Returns nil when the AX/UIA/AT-SPI handler should run unchanged.
+/// Dispatches routed calls (CDP, Blender, iOS Simulator, and handle-backed WebKit/CDP/Blender/iOS)
+/// onto their specialized backend. Returns nil when the native AX handler should run.
 public enum BackendRouter {
-    public static func dispatch(name: String, arguments: JSONValue) async -> JSONValue? {
-        if let handleId = arguments["elementId"]?.stringValue,
-           let ref = await RoutedHandleStore.shared.resolve(handleId) {
-            guard ref.backend.supportedTools.contains(name) else {
-                return ToolResult.error(CapabilityRecord.unsupportedMessage(tool: name, backend: ref.backend))
+    /// Entry point for a live handle already resolved by `TargetResolver`.
+    public static func dispatch(name: String, arguments: JSONValue, ref: RoutedRef) async -> JSONValue {
+        if case .webkit = ref {
+            return await WebKitRouter.handle(name: name, arguments: arguments, ref: ref)
+        }
+        guard ref.backend.supportedTools.contains(name) else {
+            return ToolResult.error(CapabilityRecord.unsupportedMessage(tool: name, backend: ref.backend))
+        }
+        do {
+            return try await perform(name: name, arguments: arguments, ref: ref)
+        } catch {
+            if backendMayBeGone(error) { await ProbeCache.shared.invalidate(backend: ref.backend) }
+            return ToolResult.error(error.localizedDescription)
+        }
+    }
+
+    /// Entry point for a direct CDP identity already resolved by `TargetResolver`.
+    public static func dispatchCDP(name: String, arguments: JSONValue, identity: TargetIdentity) async -> JSONValue {
+        guard CapabilityRecord.Backend.cdp.supportedTools.contains(name) else {
+            return ToolResult.error(CapabilityRecord.unsupportedMessage(tool: name, backend: .cdp))
+        }
+        do {
+            return try await performCDP(name: name, arguments: arguments, ref: nil, identity: identity)
+        } catch {
+            if backendMayBeGone(error) { await ProbeCache.shared.invalidate(backend: .cdp) }
+            return ToolResult.error(error.localizedDescription)
+        }
+    }
+
+    /// Probe-based dispatch for native/hybrid targets (attached Chromium by name, Blender, iOS Simulator).
+    /// Returns nil when the native AX handler should run unchanged.
+    public static func dispatch(
+        name: String,
+        arguments: JSONValue,
+        pageHint: URL? = nil
+    ) async -> JSONValue? {
+        if let handleId = arguments["elementId"]?.stringValue {
+            if let ref = await HandleRegistry.shared.resolve(handleId) {
+                return await dispatch(name: name, arguments: arguments, ref: ref)
             }
-            do {
-                return try await perform(name: name, arguments: arguments, ref: ref)
-            } catch {
-                if backendMayBeGone(error) { await ProbeCache.shared.invalidate(backend: ref.backend) }
-                return ToolResult.error(error.localizedDescription)
+            if await HandleRegistry.shared.isRetiredRouted(handleId) {
+                return ToolResult.error(WebPageDriver.staleHandleMessage(handleId))
             }
         }
 
         guard CapabilityRecord.routableTools.contains(name) else { return nil }
-        // open_url means "open it in a browser the user can see" — the default handler or
-        // the one named. Only an explicit headless:true sends it to the private Chromium, and
-        // only a Chrome that publishes a debug port (`_cdpPort`) gets it as a background tab.
-        if name == "open_url", arguments["headless"]?.boolValue != true,
-           arguments[BrowserRouting.attachedPortKey] == nil { return nil }
-        guard let identity = identity(from: arguments) else { return nil }
+        if name == "open_url", arguments["headless"]?.boolValue != true { return nil }
+        guard let identity = identity(from: arguments, pageHint: pageHint) else { return nil }
         if TargetIdentity.isHardwareUDID(identity.raw) {
             return ToolResult.error(TargetIdentity.hardwareDeviceGuidance(identity.raw))
         }
@@ -47,8 +67,6 @@ public enum BackendRouter {
         guard capability.backend != .ax else { return nil }
         let owned = identity.kind == .url || identity.kind == .iosSimulator
         guard capability.handles(tool: name) else {
-            // A web page or simulator has no AX path to fall back to; Blender's window
-            // chrome (menus, dialogs) does.
             guard owned else { return nil }
             return ToolResult.error(CapabilityRecord.unsupportedMessage(tool: name, backend: capability.backend))
         }
@@ -56,11 +74,7 @@ public enum BackendRouter {
         do {
             return try await perform(name: name, arguments: arguments, identity: identity, capability: capability)
         } catch {
-            // The verdict may be why it failed (Blender quit, simulator shut down): the next
-            // call re-probes instead of trusting a 30s-old answer.
             if backendMayBeGone(error) { await ProbeCache.shared.invalidate(backend: capability.backend) }
-            // run_app_code has no AX equivalent, so falling through would only replace the
-            // real error (a Python traceback, the consent request) with "no in-process backend".
             if owned || name == "run_app_code" {
                 return ToolResult.error(error.localizedDescription)
             }
@@ -68,14 +82,11 @@ public enum BackendRouter {
         }
     }
 
-    /// Who the call names, plus what only the arguments know: which page an attached Chrome is
-    /// meant to be on (`_pageURL`), which of the user's browsers the page was put in (`_cdpPort`),
-    /// both set by `BrowserRouting`, and whether the agent asked for the private headless browser.
-    static func identity(from arguments: JSONValue) -> TargetIdentity? {
+    static func identity(from arguments: JSONValue, pageHint: URL? = nil, attachedPort: UInt16? = nil) -> TargetIdentity? {
         TargetIdentity.from(arguments: arguments)?.routed(
-            pageHint: arguments[BrowserRouting.pageURLKey]?.stringValue.flatMap(TargetIdentity.parseURL),
+            pageHint: pageHint,
             headless: arguments["headless"]?.boolValue == true,
-            attachedPort: arguments[BrowserRouting.attachedPortKey]?.intValue.flatMap { UInt16(exactly: $0) }
+            attachedPort: attachedPort
         )
     }
 
@@ -112,13 +123,11 @@ public enum BackendRouter {
         }
     }
 
-    /// Transport and subprocess failures cast doubt on the cached probe verdict; a caller's
-    /// mistake, a stale element id, or a script that threw do not.
     private static func backendMayBeGone(_ error: Error) -> Bool {
         if error is Refusal || error is CDPError { return false }
         if let tool = error as? ToolError {
             switch tool {
-            case .missingParameter, .invalidParameter, .notImplemented: return false
+            case .missingParameter, .invalidParameter, .notImplemented, .elementNotFound: return false
             default: return true
             }
         }
@@ -134,12 +143,14 @@ public enum BackendRouter {
         identity: TargetIdentity?
     ) async throws -> JSONValue {
         switch name {
-        case "snapshot", "describe_screen":
+        case "snapshot":
             guard let identity else { throw ToolError.missingParameter("app") }
-            let interactive = (arguments["mode"]?.stringValue?.lowercased() ?? "interactive") != "all"
+            let interactive = try SearchScope.parseSnapshotMode(arguments)
+            let limit = max(arguments["maxElements"]?.intValue ?? 300, 1)
             let page = try await WebCDPBackend.shared.snapshot(identity: identity, interactiveOnly: interactive)
-            let ids = await RoutedHandleStore.shared.replace(refs: page.refs, scope: .cdp(page.key))
-            let elements = CDPAccessibility.compactElements(ids: ids, refs: page.refs)
+            let cappedRefs = Array(page.refs.prefix(limit))
+            let ids = await HandleRegistry.shared.replace(refs: cappedRefs, scope: .cdp(page.key))
+            let elements = CDPAccessibility.compactElements(ids: ids, refs: cappedRefs)
             var fields: [String: JSONValue] = [
                 "backend": .string("cdp"),
                 "mode": .string(interactive ? "interactive" : "all"),
@@ -147,43 +158,134 @@ public enum BackendRouter {
                 "elements": .array(elements),
             ]
             if let url = page.url { fields["url"] = .string(url) }
+            if page.refs.count > cappedRefs.count {
+                fields["truncated"] = .bool(true)
+                fields["matched"] = .int(page.refs.count)
+            }
             if !page.loaded {
                 fields["note"] = .string("The page's load event did not fire within \(Int(WebCDPBackend.loadTimeout))s; this is whatever had rendered. Re-snapshot (or wait_for_element) if content looks incomplete.")
             }
             return ToolResult.json(.object(fields))
+
         case "click", "double_click":
-            guard let ref else { throw needsElementId(name, noun: "web page") }
             let double = name == "double_click"
-            try await WebCDPBackend.shared.click(ref: ref, clickCount: double ? 2 : 1)
+            if let ref {
+                try await WebCDPBackend.shared.click(ref: ref, clickCount: double ? 2 : 1)
+                return ToolResult.action(success: true, method: double ? "cdp-double-click" : "cdp-click")
+            }
+            guard let identity else { throw needsElementOrSelector(name, noun: "web page") }
+            if let x = arguments["x"]?.doubleValue, let y = arguments["y"]?.doubleValue {
+                try await WebCDPBackend.shared.click(identity: identity, point: CDPPoint(x: x, y: y), clickCount: double ? 2 : 1)
+                return ToolResult.action(success: true, method: double ? "cdp-coord-double-click" : "cdp-coord-click")
+            }
+            let resolved = try await resolveCDPSelector(identity: identity, arguments: arguments, tool: name)
+            try await WebCDPBackend.shared.click(ref: resolved, clickCount: double ? 2 : 1)
             return ToolResult.action(success: true, method: double ? "cdp-double-click" : "cdp-click")
+
         case "type_text":
-            guard let ref else { throw needsElementId(name, noun: "web page") }
             guard let text = arguments["text"]?.stringValue else { throw ToolError.missingParameter("text") }
-            try await WebCDPBackend.shared.typeText(ref: ref, text: text)
+            let append = arguments["append"]?.boolValue == true
+            let targetRef: RoutedRef
+            if let ref {
+                targetRef = ref
+            } else if let identity {
+                targetRef = try await resolveCDPSelector(identity: identity, arguments: arguments, tool: name)
+            } else {
+                throw needsElementOrSelector(name, noun: "web page")
+            }
+            try await WebCDPBackend.shared.typeText(ref: targetRef, text: text, append: append)
             return ToolResult.action(success: true, method: "cdp-type")
-        case "read_text", "read_all_text":
+
+        case "read_text":
+            let targetRef: RoutedRef
+            if let ref {
+                targetRef = ref
+            } else if let identity {
+                targetRef = try await resolveCDPSelector(identity: identity, arguments: arguments, tool: name)
+            } else {
+                throw needsElementOrSelector(name, noun: "web page")
+            }
+            let text = try await WebCDPBackend.shared.readText(ref: targetRef)
+            return ToolResult.json(.object(["text": .string(text), "backend": .string("cdp")]))
+
+        case "read_all_text":
             if let ref {
                 let text = try await WebCDPBackend.shared.readText(ref: ref)
-                return ToolResult.json(.object(["text": .string(text), "backend": .string("cdp")]))
+                return WebJS.formatReadAllText(rawText: text, backend: "cdp", maxResults: arguments["maxResults"]?.intValue)
             }
-            guard name == "read_all_text", let identity else { throw needsElementId(name, noun: "web page") }
+            guard let identity else { throw ToolError.missingParameter("app") }
             let text = try await WebCDPBackend.shared.readAllText(identity: identity)
-            return ToolResult.json(.object(["text": .string(text), "backend": .string("cdp")]))
-        case "screenshot_window", "screenshot_element", "screenshot_screen":
+            return WebJS.formatReadAllText(rawText: text, backend: "cdp", maxResults: arguments["maxResults"]?.intValue)
+
+        case "scroll":
+            guard let deltaY = arguments["deltaY"]?.doubleValue else { throw ToolError.missingParameter("deltaY") }
+            let deltaX = arguments["deltaX"]?.doubleValue ?? 0
+            if let ref {
+                let pos = try await WebCDPBackend.shared.scroll(
+                    identity: TargetIdentity(raw: "cdp"),
+                    deltaX: deltaX,
+                    deltaY: deltaY,
+                    ref: ref
+                )
+                return ToolResult.json(.object(["backend": .string("cdp"), "scrollX": .double(pos.x), "scrollY": .double(pos.y)]))
+            }
+            guard let identity else { throw ToolError.missingParameter("app") }
+            let selector = try WebSelector.parse(arguments)
+            let resolvedRef: RoutedRef? = selector.isEmpty
+                ? nil
+                : try await WebCDPBackend.shared.resolveSelector(identity: identity, selector: selector, timeout: 0)
+            let pos = try await WebCDPBackend.shared.scroll(identity: identity, deltaX: deltaX, deltaY: deltaY, ref: resolvedRef)
+            return ToolResult.json(.object(["backend": .string("cdp"), "scrollX": .double(pos.x), "scrollY": .double(pos.y)]))
+
+        case "assert_value":
+            return try await performCDPAssertValue(arguments: arguments, ref: ref, identity: identity)
+
+        case "screenshot_element":
+            let targetRef: RoutedRef
+            if let ref {
+                targetRef = ref
+            } else if let identity {
+                targetRef = try await resolveCDPSelector(identity: identity, arguments: arguments, tool: name)
+            } else {
+                throw needsElementOrSelector(name, noun: "web page")
+            }
+            let image = try await WebCDPBackend.shared.screenshotElementImage(ref: targetRef)
+            let encoding = try CaptureTools.parseEncodingParams(from: arguments)
+            let encoded = try ImageEncoder.encode(
+                image,
+                maxLongestSide: encoding.maxLongestSide,
+                format: encoding.format,
+                quality: encoding.quality
+            )
+            return try WebJS.formatScreenshotResult(
+                data: encoded.data,
+                mimeType: encoded.mimeType,
+                format: encoding.format,
+                outputPath: encoding.outputPath,
+                backend: "cdp"
+            )
+
+        case "screenshot_window", "screenshot_screen":
             guard let identity else {
-                throw Refusal(message: "\(name) by elementId is not supported on web targets; use screenshot_window with the page url.")
+                throw Refusal(message: "\(name) needs app/url; for an element screenshot use screenshot_element.")
             }
-            let data = try await WebCDPBackend.shared.screenshot(identity: identity)
-            // Chrome captures at device pixels (2560 px across for a 1280-pt window). Give the page
-            // the size, format and quality every other screenshot gets.
-            let encoding = CaptureTools.encodingParams(from: arguments)
-            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-                return ToolResult.image(base64: data.base64EncodedString(), mimeType: "image/jpeg")
-            }
-            let encoded = try ImageEncoder.encode(image, maxLongestSide: encoding.maxLongestSide,
-                                                  format: encoding.format, quality: encoding.quality)
-            return ToolResult.image(base64: encoded.data.base64EncodedString(), mimeType: encoded.mimeType)
+            let fullPage = arguments["fullPage"]?.boolValue == true
+            let image = try await WebCDPBackend.shared.screenshotImage(identity: identity, fullPage: fullPage)
+            let encoding = try CaptureTools.parseEncodingParams(from: arguments)
+            let encoded = try ImageEncoder.encode(
+                image,
+                maxLongestSide: encoding.maxLongestSide,
+                format: encoding.format,
+                quality: encoding.quality
+            )
+            return try WebJS.formatScreenshotResult(
+                data: encoded.data,
+                mimeType: encoded.mimeType,
+                format: encoding.format,
+                outputPath: encoding.outputPath,
+                backend: "cdp"
+            )
+
         case "open_url":
             guard let identity else { throw ToolError.missingParameter("url") }
             let session = try await WebCDPBackend.shared.openURL(identity: identity)
@@ -197,34 +299,131 @@ public enum BackendRouter {
                 fields["tab"] = .string("background")
                 fields["note"] = .string("Opened in a background tab of the user's Chrome: their window, tab and focus did not change. Drive it with app:\"chrome\" (it follows this page) or the same url.")
             }
-            if !session.loaded { fields["note"] = .string("Load event not seen within \(Int(WebCDPBackend.loadTimeout))s.") }
+            if !session.loaded {
+                fields["note"] = .string("Load event not seen within \(Int(WebCDPBackend.loadTimeout))s.")
+            }
             return ToolResult.json(.object(fields))
+
         case "run_app_code":
             guard let identity else { throw ToolError.missingParameter("app") }
             guard let code = arguments["code"]?.stringValue else { throw ToolError.missingParameter("code") }
-            try requireConsent(backend: "cdp", arguments: arguments, detail: "JavaScript inside the page")
-            let result = try await WebCDPBackend.shared.evaluate(identity: identity, expression: code)
-            return ToolResult.json(.object(["backend": .string("cdp"), "result": result]))
+            // Check consent before launching or navigating Chromium whenever a target URL or
+            // existing session URL is already known, so unconsented calls have zero side effects.
+            let preflightURL: String?
+            if let explicit = identity.url?.absoluteString ?? identity.pageHint?.absoluteString {
+                preflightURL = explicit
+            } else {
+                preflightURL = await WebCDPBackend.shared.existingSessionURL(identity: identity)
+            }
+            if let preflightURL {
+                try CodeExecConsent.shared.require(
+                    backend: "cdp",
+                    urlString: preflightURL,
+                    arguments: arguments,
+                    detail: "JavaScript inside the page"
+                )
+            }
+            // Re-verify consent against the live page origin (catches cross-origin redirects and
+            // bare browser calls where the tab's URL had not been read yet; fails closed on error).
+            let liveURL = try await WebCDPBackend.shared.currentPageURL(identity: identity)
+            try CodeExecConsent.shared.require(
+                backend: "cdp",
+                urlString: liveURL,
+                arguments: arguments,
+                detail: "JavaScript inside the page"
+            )
+            return try await WebPageDriver.evaluateCode(code: code, arguments: arguments, backend: "cdp") { asStatements in
+                try await WebCDPBackend.shared.evaluateWrapped(identity: identity, code: code, asStatements: asStatements)
+            }
+
         case "assert_visible", "assert_not_visible", "wait_for_element", "find_elements":
             guard let identity else {
-                throw Refusal(message: "\(name) takes a selector (labelContains, role, identifier …) with app or url, not an elementId.")
+                throw Refusal(message: "\(name) takes a selector (labelContains, role, identifier ...) with app or url, not an elementId.")
             }
             return try await performCDPQuery(name: name, arguments: arguments, identity: identity)
+
         default:
             throw Refusal(message: CapabilityRecord.unsupportedMessage(tool: name, backend: .cdp))
         }
     }
 
-    /// Selector tools against a live page. Waiting is the page's problem, not the caller's:
-    /// `wait_for_element` and `assert_*` poll to their timeout the way the AX versions do,
-    /// instead of judging the first snapshot (taken mid-render, so usually empty).
+    private static func resolveCDPSelector(
+        identity: TargetIdentity,
+        arguments: JSONValue,
+        tool: String
+    ) async throws -> RoutedRef {
+        let selector = try WebSelector.parse(arguments)
+        guard !selector.isEmpty else {
+            throw needsElementOrSelector(tool, noun: "web page")
+        }
+        let timeout = min(max(arguments["timeout"]?.doubleValue ?? 0, 0), 60)
+        return try await WebCDPBackend.shared.resolveSelector(identity: identity, selector: selector, timeout: timeout)
+    }
+
+    private static func performCDPAssertValue(
+        arguments: JSONValue,
+        ref: RoutedRef?,
+        identity: TargetIdentity?
+    ) async throws -> JSONValue {
+        let expectation = try ValueAssertion.parse(arguments)
+        let selector = ref == nil ? try WebSelector.parse(arguments) : WebSelector()
+        if ref == nil && selector.isEmpty {
+            throw ToolError.invalidParameter("assert_value needs an elementId or a selector (role, identifier, title, description, labelContains)")
+        }
+        let timeout = min(max(arguments["timeout"]?.doubleValue ?? 7, 0), 300)
+        let pollInterval = max(arguments["pollInterval"]?.doubleValue ?? 0.5, 0.1)
+
+        struct Tick: Sendable {
+            var observed: ValueAssertion.Observed?
+            var failures: [String]
+        }
+
+        let result = try await Polling.until(timeout: timeout, interval: pollInterval) {
+            let targetRef: RoutedRef
+            if let ref {
+                targetRef = ref
+            } else if let identity {
+                let outcome = try await WebCDPBackend.shared.query(
+                    identity: identity,
+                    selector: selector,
+                    expect: .present,
+                    timeout: 0,
+                    pollInterval: 0.1
+                )
+                guard outcome.satisfied, let first = outcome.matched.first else {
+                    return (Tick(observed: nil, failures: ["element not found (\(selector.summary))"]), false)
+                }
+                targetRef = outcome.refs[first]
+            } else {
+                throw ToolError.missingParameter("app or elementId")
+            }
+            let observed = try await WebCDPBackend.shared.readState(ref: targetRef)
+            let failures = expectation.mismatches(for: observed)
+            return (Tick(observed: observed, failures: failures), failures.isEmpty)
+        }
+
+        guard result.satisfied, let observed = result.value.observed else {
+            return ToolResult.error("assert_value FAILED after \(timeout)s: \(result.value.failures.joined(separator: "; "))")
+        }
+        var fields: [String: JSONValue] = [
+            "passed": .bool(true),
+            "value": .string(observed.value),
+            "enabled": .bool(observed.enabled),
+            "focused": .bool(observed.focused),
+            "elapsed": .double(result.elapsed),
+            "backend": .string("cdp"),
+        ]
+        if let checked = observed.checked { fields["checked"] = .bool(checked) }
+        return ToolResult.json(.object(fields))
+    }
+
     private static func performCDPQuery(name: String, arguments: JSONValue, identity: TargetIdentity) async throws -> JSONValue {
-        let selector = try CDPSelector.parse(arguments)
+        let selector = try WebSelector.parse(arguments)
         if selector.isEmpty && name != "find_elements" {
             throw ToolError.invalidParameter("\(name) needs a selector: role, identifier, title, titleContains, description, descriptionContains or labelContains")
         }
         let defaultTimeout: Double = name == "wait_for_element" ? 10 : name == "find_elements" ? 0 : 7
-        let timeout = max(arguments["timeout"]?.doubleValue ?? defaultTimeout, 0)
+        let timeout = min(max(arguments["timeout"]?.doubleValue ?? defaultTimeout, 0), 300)
         let pollInterval = max(arguments["pollInterval"]?.doubleValue ?? 0.5, 0.1)
         let outcome = try await WebCDPBackend.shared.query(
             identity: identity,
@@ -242,6 +441,7 @@ public enum BackendRouter {
                 return ToolResult.error("assert_not_visible FAILED: element matching \(selector.summary) was still present after \(timeout)s")
             }
             return ToolResult.json(.object(["passed": .bool(true), "elapsed": elapsed, "backend": backend]))
+
         case "assert_visible", "wait_for_element":
             guard outcome.satisfied, let first = outcome.matched.first else {
                 if name == "assert_visible" {
@@ -254,7 +454,7 @@ public enum BackendRouter {
                     "backend": backend,
                 ]))
             }
-            let ids = await RoutedHandleStore.shared.replace(refs: outcome.refs, scope: .cdp(outcome.key))
+            let ids = await HandleRegistry.shared.replace(refs: outcome.refs, scope: .cdp(outcome.key))
             var fields: [String: JSONValue] = [
                 name == "assert_visible" ? "passed" : "found": .bool(true),
                 "id": .string(ids[first]),
@@ -266,9 +466,9 @@ public enum BackendRouter {
                 if !label.isEmpty { fields["label"] = .string(label) }
             }
             return ToolResult.json(.object(fields))
+
         default:
-            let ids = await RoutedHandleStore.shared.replace(refs: outcome.refs, scope: .cdp(outcome.key))
-            // prefix() traps on a negative count.
+            let ids = await HandleRegistry.shared.replace(refs: outcome.refs, scope: .cdp(outcome.key))
             let limit = max(arguments["maxResults"]?.intValue ?? 20, 0)
             let shown = Array(outcome.matched.prefix(limit))
             let elements = CDPAccessibility.compactElements(ids: shown.map { ids[$0] }, refs: shown.map { outcome.refs[$0] })
@@ -282,16 +482,35 @@ public enum BackendRouter {
 
     // MARK: - Blender
 
+    /// Encodes a Swift string as a safe JSON string literal for Python `json.loads(...)`,
+    /// immune to quotes, backslashes, newlines, or control characters in Blender object names.
+    static func pythonJSONLiteral(_ value: String) throws -> String {
+        let data = try JSONEncoder().encode(value)
+        guard let literal = String(data: data, encoding: .utf8) else {
+            throw ToolError.actionFailed("Failed to encode Blender object name as UTF-8 JSON")
+        }
+        return literal
+    }
+
     private static func performBlender(name: String, arguments: JSONValue, ref: RoutedRef) async throws -> JSONValue {
         guard case .blender(let objectName, _, let endpoint) = ref else {
             throw ToolError.actionFailed("Not a Blender element")
         }
         switch name {
         case "click":
-            try requireConsent(backend: "bpy", arguments: arguments, detail: "Python inside Blender")
-            let code = "import bpy; obj=bpy.data.objects.get('\(escape(objectName))');\n" +
-                "result={'selected': False}\n" +
-                "if obj:\n    bpy.context.view_layer.objects.active=obj; obj.select_set(True); result={'selected': True, 'name': obj.name}"
+            try CodeExecConsent.shared.require(backend: "bpy", urlString: nil, arguments: arguments, detail: "Python inside Blender")
+            // Double-encoded so Python parses a raw string literal safely through json.loads.
+            let encoded = try pythonJSONLiteral(try pythonJSONLiteral(objectName))
+            let code = """
+            import json, bpy
+            _name = json.loads(\(encoded))
+            obj = bpy.data.objects.get(_name)
+            result = {'selected': False}
+            if obj:
+                bpy.context.view_layer.objects.active = obj
+                obj.select_set(True)
+                result = {'selected': True, 'name': obj.name}
+            """
             let result = try await BlenderBackend.execute(endpoint: endpoint, code: code)
             return ToolResult.json(.object(["backend": .string(endpoint.kind.rawValue), "result": result, "method": .string("bpy-select")]))
         default:
@@ -304,16 +523,13 @@ public enum BackendRouter {
         arguments: JSONValue,
         capability: CapabilityRecord
     ) async throws -> JSONValue {
-        // The probe already handshook and cached its answer; use that endpoint rather than
-        // handshaking 21 ports again. A failure invalidates the cache, which is what
-        // triggers the next handshake.
         guard let endpoint = BlenderEndpoint(record: capability) else {
             throw ToolError.actionFailed(capability.askDetail ?? "Blender socket unavailable")
         }
         switch name {
-        case "snapshot", "describe_screen":
+        case "snapshot":
             let refs = try await BlenderBackend.sceneSnapshot(endpoint: endpoint)
-            let ids = await RoutedHandleStore.shared.replace(refs: refs, scope: .blender(endpoint.address))
+            let ids = await HandleRegistry.shared.replace(refs: refs, scope: .blender(endpoint.address))
             let elements: [JSONValue] = zip(ids, refs).map { id, ref in
                 guard case .blender(let objectName, let kind, _) = ref else {
                     return .object(["id": .string(id)])
@@ -333,9 +549,9 @@ public enum BackendRouter {
             ]))
         case "run_app_code":
             guard let code = arguments["code"]?.stringValue else { throw ToolError.missingParameter("code") }
-            try requireConsent(backend: "bpy", arguments: arguments, detail: "Python inside Blender")
+            try CodeExecConsent.shared.require(backend: "bpy", urlString: nil, arguments: arguments, detail: "Python inside Blender")
             let result = try await BlenderBackend.execute(endpoint: endpoint, code: code)
-            return ToolResult.json(.object(["backend": .string(endpoint.kind.rawValue), "result": result]))
+            return try WebJS.formatCodeResult(backend: endpoint.kind.rawValue, value: result, arguments: arguments)
         case "click":
             throw needsElementId(name, noun: "Blender scene")
         default:
@@ -364,15 +580,13 @@ public enum BackendRouter {
         arguments: JSONValue,
         capability: CapabilityRecord
     ) async throws -> JSONValue {
-        // The probe's resolved UDID, never the identity's: "booted" is an alias only this
-        // router understands, and idb rejects it.
         guard let udid = capability.resolvedUDID else {
             throw ToolError.actionFailed("The simulator UDID was not resolved; call inspect_capabilities.")
         }
         switch name {
-        case "snapshot", "describe_screen":
+        case "snapshot":
             let refs = try await IOSSimBackend.shared.snapshot(udid: udid)
-            let ids = await RoutedHandleStore.shared.replace(refs: refs, scope: .ios(udid))
+            let ids = await HandleRegistry.shared.replace(refs: refs, scope: .ios(udid))
             let elements: [JSONValue] = zip(ids, refs).map { id, ref in
                 guard case .ios(_, let identifier, let role, let label, let x, let y, let w, let h) = ref else {
                     return .object(["id": .string(id)])
@@ -405,24 +619,11 @@ public enum BackendRouter {
 
     // MARK: - Shared
 
-    /// These backends act on handles, not selectors, so a bare click has nothing to aim at.
     private static func needsElementId(_ tool: String, noun: String) -> Refusal {
-        Refusal(message: "\(tool) on a \(noun) needs an elementId — call snapshot first and pass one of its ids.")
+        Refusal(message: "\(tool) on a \(noun) needs an elementId; call snapshot first and pass one of its IDs.")
     }
 
-    private static func requireConsent(backend: String, arguments: JSONValue, detail: String) throws {
-        if CodeExecConsent.shared.isGranted(backend) { return }
-        if arguments["consent"]?.boolValue == true {
-            CodeExecConsent.shared.grant(backend)
-            return
-        }
-        throw Refusal(
-            message: "Code execution (\(detail)) requires consent:true once per machine. This runs inside the target app."
-        )
-    }
-
-    private static func escape(_ value: String) -> String {
-        value.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "'", with: "\\'")
+    private static func needsElementOrSelector(_ tool: String, noun: String) -> Refusal {
+        Refusal(message: "\(tool) on a \(noun) needs an elementId or a selector (labelContains, role, identifier, title, description).")
     }
 }

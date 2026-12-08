@@ -1,38 +1,52 @@
 import Foundation
 import ApplicationServices
-import MCPServer
 import AccessibilityEngine
+import CoreJSON
+import MCPServer
 
 struct InspectionTools {
     static func register(in registry: ToolRegistry) {
         registry.register(.init(
             name: "get_element_tree",
-            description: "Get the accessibility UI element tree for an application. Returns a hierarchical JSON tree of UI elements with roles, titles, and properties.",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "app": .object([
-                        "type": .string("string"),
-                        "description": .string("Bundle ID, app name, or PID"),
-                    ]),
-                    "maxDepth": .object([
-                        "type": .string("integer"),
-                        "description": .string("Maximum tree depth (default 5)"),
-                    ]),
+            description: "Return the hierarchical accessibility UI element tree for a running application.",
+            inputSchema: ToolSchemas.object(ToolSchemas.merging(
+                ToolSchemas.appAndPID,
+                [
+                    "maxDepth": .object(["type": .string("integer"), "description": .string("Maximum traversal depth (default 5)"), "default": .int(5)]),
+                    "maxElements": .object(["type": .string("integer"), "description": .string("Maximum nodes returned (default 2000)"), "default": .int(2000)]),
+                    "windowIndex": .object(["type": .string("integer"), "description": .string("Optional 0-based window index")]),
                     "detail": .object([
                         "type": .string("string"),
-                        "description": .string("'lean' (default) returns role/title/identifier/value/enabled/focused/children. 'full' also includes description/roleDescription/position/size/actions."),
+                        "enum": .array([.string("lean"), .string("full")]),
+                        "default": .string("lean"),
+                        "description": .string("'lean' (default) or 'full' attribute set"),
                     ]),
-                ]),
-                "required": .array([.string("app")]),
-            ]),
+                ]
+            )),
             handler: { args in
-                let pid = try args!.resolvePID()
+                let pid = try await (args ?? .object([:])).resolvePID()
                 let maxDepth = args?["maxDepth"]?.intValue ?? 5
-                let detail = AXTreeDetail(raw: args?["detail"]?.stringValue)
+                let maxElements = max(1, args?["maxElements"]?.intValue ?? 2000)
+                let windowIndex = args?["windowIndex"]?.intValue
+                let detail: AXTreeDetail
+                if let rawDetail = args?["detail"]?.stringValue {
+                    guard let parsed = AXTreeDetail(rawValue: rawDetail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
+                        throw ToolError.invalidParameter("detail must be 'lean' or 'full', got '\(rawDetail)'")
+                    }
+                    detail = parsed
+                } else {
+                    detail = .lean
+                }
                 let tree = await AXExecutor.app(pid).run {
                     let appElement = AXElement.application(pid: pid, timeout: AXElement.defaultToolTimeout)
-                    return AXElementTree.buildTree(root: appElement, maxDepth: maxDepth, detail: detail)
+                    let root: AXElement
+                    if let windowIndex {
+                        let windows = appElement.windows
+                        root = windows.indices.contains(windowIndex) ? windows[windowIndex] : appElement
+                    } else {
+                        root = appElement
+                    }
+                    return AXElementTree.buildTree(root: root, maxDepth: maxDepth, detail: detail, nodeBudget: maxElements)
                 }
                 return ToolResult.json(tree)
             }
@@ -40,61 +54,19 @@ struct InspectionTools {
 
         registry.register(.init(
             name: "find_elements",
-            description: "Search for UI elements by role, title, identifier, description, or visible label text. Returns matches with their paths for use with interaction tools. Use labelContains when you can see the text on screen but don't know which AX attribute carries it (SwiftUI varies).",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "app": .object([
-                        "type": .string("string"),
-                        "description": .string("Bundle ID, app name, or PID"),
-                    ]),
-                    "role": .object([
-                        "type": .string("string"),
-                        "description": .string("AX role (e.g. 'AXButton', 'AXTextField', 'AXStaticText')"),
-                    ]),
-                    "title": .object([
-                        "type": .string("string"),
-                        "description": .string("Exact AXTitle match"),
-                    ]),
-                    "titleContains": .object([
-                        "type": .string("string"),
-                        "description": .string("Partial AXTitle match (case-insensitive)"),
-                    ]),
-                    "identifier": .object([
-                        "type": .string("string"),
-                        "description": .string("Accessibility identifier (.accessibilityIdentifier in SwiftUI)"),
-                    ]),
-                    "value": .object([
-                        "type": .string("string"),
-                        "description": .string("Element AXValue"),
-                    ]),
-                    "description": .object([
-                        "type": .string("string"),
-                        "description": .string("Exact AXDescription match (SwiftUI Button labels often land here)"),
-                    ]),
-                    "descriptionContains": .object([
-                        "type": .string("string"),
-                        "description": .string("Partial AXDescription match (case-insensitive)"),
-                    ]),
-                    "labelContains": .object([
-                        "type": .string("string"),
-                        "description": .string("Substring match across title/description/help/value — use when you see the text but don't know where SwiftUI put it"),
-                    ]),
-                    "maxResults": .object([
-                        "type": .string("integer"),
-                        "description": .string("Maximum results to return (default 20)"),
-                    ]),
+            description: "Search for UI elements by role, title, identifier, description, value, or labelContains across AX, WebKit, and CDP.",
+            inputSchema: ToolSchemas.object(SelectorSchema.merged(into: ToolSchemas.merging(
+                ToolSchemas.appAndPID,
+                [
+                    "maxResults": .object(["type": .string("integer"), "description": .string("Maximum matching elements to return (default 20)"), "default": .int(20)]),
                     "scope": SelectorSchema.scopeProperty(default: "app"),
-                ]),
-                "required": .array([.string("app")]),
-            ]),
+                ]
+            ))),
             handler: { args in
-                let pid = try args!.resolvePID()
+                let pid = try await (args ?? .object([:])).resolvePID()
+                try SearchScope.validate(args)
                 let criteria = AXElementSearchCriteria(from: args, maxResults: args?["maxResults"]?.intValue ?? 20)
 
-                // Result attributes are read inside the lane, in one batched read per
-                // element: outside it they would race the app's other lane work and cost
-                // eight separate AX round-trips per match.
                 let items: [JSONValue] = await AXExecutor.app(pid).run {
                     let root = SearchScope.root(pid: pid, args: args, defaultScope: "app")
                     return AXElementSearch.find(root: root, criteria: criteria).map { r in
@@ -124,6 +96,7 @@ struct InspectionTools {
                 }
 
                 return ToolResult.json(.object([
+                    "backend": .string("ax"),
                     "count": .int(items.count),
                     "elements": .array(items),
                 ]))
@@ -132,32 +105,30 @@ struct InspectionTools {
 
         registry.register(.init(
             name: "get_element_attributes",
-            description: "Get all accessibility attributes of a specific UI element found by role and title/identifier",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "app": .object([
-                        "type": .string("string"),
-                        "description": .string("Bundle ID, app name, or PID"),
-                    ]),
-                    "role": .object([
-                        "type": .string("string"),
-                        "description": .string("AX role of the element"),
-                    ]),
-                    "title": .object([
-                        "type": .string("string"),
-                        "description": .string("Title of the element"),
-                    ]),
-                    "identifier": .object([
-                        "type": .string("string"),
-                        "description": .string("Accessibility identifier"),
-                    ]),
-                ]),
-                "required": .array([.string("app")]),
-            ]),
+            description: "Inspect all accessibility attributes and supported actions of a UI element matched by elementId or selector.",
+            inputSchema: ToolSchemas.object(SelectorSchema.merged(into: ToolSchemas.merging(
+                ToolSchemas.appAndPID,
+                ToolSchemas.elementIdProperty,
+                ["scope": SelectorSchema.scopeProperty(default: "app")]
+            ))),
             handler: { args in
-                let pid = try args!.resolvePID()
+                let pid = try await (args ?? .object([:])).resolvePID()
+                try SearchScope.validate(args)
+                let handleId = args?["elementId"]?.stringValue
                 let criteria = AXElementSearchCriteria(from: args, maxResults: 1)
+
+                var cached: AXElement?
+                if let handleId {
+                    switch await HandleRegistry.shared.lookupAX(handleId, expectedPID: pid) {
+                    case .live(let el): cached = el
+                    case .busy: return InteractionTools.busyHandleError(handleId)
+                    case .stale:
+                        if !criteria.hasAnyMatcher {
+                            return InteractionTools.staleHandleError(handleId)
+                        }
+                    }
+                }
+                let resolvedCached = cached
 
                 enum Lookup: Sendable {
                     case notFound
@@ -165,15 +136,18 @@ struct InspectionTools {
                     case attributes(JSONValue)
                 }
                 let result = await AXExecutor.app(pid).run { () -> Lookup in
-                    let appElement = AXElement.application(pid: pid, timeout: AXElement.defaultToolTimeout)
-                    let results = AXElementSearch.find(root: appElement, criteria: criteria)
-                    guard let first = results.first else { return .notFound }
+                    let element: AXElement
+                    let path: String
+                    if let el = resolvedCached, el.role != nil {
+                        element = el
+                        path = handleId ?? "handle"
+                    } else {
+                        let root = SearchScope.root(pid: pid, args: args, defaultScope: "app")
+                        guard let first = AXElementSearch.find(root: root, criteria: criteria).first else { return .notFound }
+                        element = first.element
+                        path = first.path
+                    }
 
-                    let element = first.element
-                    // One AXUIElementCopyMultipleAttributeValues for the whole element. The
-                    // per-attribute probing this replaces made up to four reads for every
-                    // attribute (String, Bool, Int, then the type tag), each a round-trip
-                    // to the target app.
                     let names = element.attributeNames
                     let raw = element.readAttributes(names)
                     if raw.isEmpty && !names.isEmpty { return .unreadable }
@@ -183,13 +157,10 @@ struct InspectionTools {
                             attrs[name] = .string("[empty]")
                             continue
                         }
-                        // Classify scalars by their real CF type so toggles/sliders surface
-                        // their actual state (CFBoolean/CFNumber), not "(complex value)".
-                        // Skip walking large relationship/UI-element attrs; just name their shape.
                         attrs[name] = AXValueExtract.jsonValue(value) ?? .string(complexTypeTag(of: value))
                     }
                     attrs["_actions"] = .array(element.actionNames.map { .string($0) })
-                    attrs["_path"] = .string(first.path)
+                    attrs["_path"] = .string(path)
                     return .attributes(.object(attrs))
                 }
 
@@ -197,7 +168,7 @@ struct InspectionTools {
                 case .notFound:
                     return ToolResult.error("Element not found")
                 case .unreadable:
-                    return ToolResult.error("Element found but none of its attributes could be read — the app may be busy or the element was destroyed. Re-run, or re-snapshot.")
+                    return ToolResult.error("Element found but none of its attributes could be read; the app may be busy or the element was destroyed. Re-run or re-snapshot.")
                 case .attributes(let attrs):
                     return ToolResult.json(attrs)
                 }
@@ -210,16 +181,10 @@ struct InspectionTools {
     static func registerGetFocusedElement(in registry: ToolRegistry) {
         registry.register(.init(
             name: "get_focused_element",
-            description: "Report the element that holds the app's INTERNAL keyboard focus (kAXFocusedUIElement) — role, label, value, frame, and enclosing window. Works while the app is in the background (every app keeps its own focus chain even when not frontmost). Use before/after type_text to verify where keystrokes will land.",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "app": .object(["type": .string("string"), "description": .string("Bundle ID, app name, or PID")]),
-                ]),
-                "required": .array([.string("app")]),
-            ]),
+            description: "Report the element holding an application's internal keyboard focus (works in background).",
+            inputSchema: ToolSchemas.object(ToolSchemas.appAndPID),
             handler: { args in
-                let pid = try args!.resolvePID()
+                let pid = try await (args ?? .object([:])).resolvePID()
                 let result = await AXExecutor.app(pid).run { () -> JSONValue in
                     let app = AXElement.application(pid: pid, timeout: AXElement.defaultToolTimeout)
                     guard let ref: AXUIElement = app.attribute(kAXFocusedUIElementAttribute) else {
@@ -240,16 +205,8 @@ struct InspectionTools {
                             "w": .double(f.size.width), "h": .double(f.size.height),
                         ])
                     }
-                    // Name the enclosing window so multi-window focus is unambiguous.
-                    var current: AXElement? = el
-                    var hops = 0
-                    while let node = current, hops < 64 {
-                        if node.role == "AXWindow" {
-                            if let t = node.title, !t.isEmpty { fields["window"] = .string(t) }
-                            break
-                        }
-                        current = node.parent
-                        hops += 1
+                    if let winTitle = el.enclosingWindow()?.title, !winTitle.isEmpty {
+                        fields["window"] = .string(winTitle)
                     }
                     return .object(fields)
                 }
@@ -261,10 +218,6 @@ struct InspectionTools {
         ))
     }
 
-    /// A short, token-lean tag describing a non-scalar attribute value instead of the old
-    /// opaque "(complex value)" literal. We read the raw CFTypeRef once and name its shape
-    /// (array / AX element / AX point-or-size / class name) — never recursing into it, so a
-    /// big relationship attribute (children, related elements) can't explode the payload.
     static func complexTypeTag(of raw: CFTypeRef) -> String {
         let typeID = CFGetTypeID(raw)
         if typeID == CFArrayGetTypeID() {
@@ -279,7 +232,6 @@ struct InspectionTools {
             if AXValueExtract.size(raw) != nil { return "[axvalue size]" }
             return "[axvalue]"
         }
-        // Fall back to the CF/NS class name (e.g. AXTextMarker, NSAttributedString, NSURL).
         let className = CFCopyTypeIDDescription(typeID) as String? ?? "value"
         return "[\(className)]"
     }

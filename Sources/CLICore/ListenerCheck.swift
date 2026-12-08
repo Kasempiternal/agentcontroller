@@ -1,21 +1,21 @@
 import Foundation
 import PortOwnership
 
-/// Whether the process on a loopback port is one of this user's, asked before every request
-/// the bridge relays. Remembers the pid it found per port, so that per-request check looks
-/// at one process instead of walking all of them.
+/// Checks whether the process on a loopback port is one of this user's, caching the pid per port
+/// so per-request checks avoid walking all user processes.
 final class ListenerCheck: @unchecked Sendable {
     private let lock = NSLock()
     private var seen: [UInt16: pid_t] = [:]
     private let owner: (UInt16) -> pid_t?
     private let holds: (pid_t, UInt16) -> Bool
+    private let verifyPeer: (UInt16) -> Bool
 
-    /// The defaults are the real lookups; tests stand in another user's listener, which they
-    /// cannot create.
     init(owner: @escaping (UInt16) -> pid_t? = LoopbackListener.owner(port:),
-         holds: @escaping (pid_t, UInt16) -> Bool = LoopbackListener.isListening(pid:port:)) {
+         holds: @escaping (pid_t, UInt16) -> Bool = LoopbackListener.isListening(pid:port:),
+         verifyPeer: @escaping (UInt16) -> Bool = LoopbackListener.allConnectedPeersBelongToCurrentUserOrClosed(port:)) {
         self.owner = owner
         self.holds = holds
+        self.verifyPeer = verifyPeer
     }
 
     func isOurs(_ port: UInt16) -> Bool {
@@ -28,5 +28,19 @@ final class ListenerCheck: @unchecked Sendable {
         seen[port] = found
         lock.unlock()
         return found != nil
+    }
+
+    func isOurs(_ endpoint: Endpoint) -> Bool {
+        if endpoint.pid > 0, holds(endpoint.pid, endpoint.port) {
+            lock.lock()
+            seen[endpoint.port] = endpoint.pid
+            lock.unlock()
+            return true
+        }
+        return isOurs(endpoint.port)
+    }
+
+    func peerIsOurs(_ port: UInt16) -> Bool {
+        verifyPeer(port)
     }
 }

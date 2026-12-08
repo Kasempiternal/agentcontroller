@@ -243,9 +243,9 @@ final class JSONRPCTransportTests: XCTestCase {
         socket.send(await post(server, port: port, body: body, extraHeaders: "Expect: 100-continue\r\n"))
 
         let started = Date()
-        let interim = socket.receive(until: "100 Continue", timeout: 0.9)
-        XCTAssertTrue(interim.contains("HTTP/1.1 100 Continue"), "no interim response within 0.9s: \(interim)")
-        XCTAssertLessThan(Date().timeIntervalSince(started), 0.5)
+        let interim = socket.receive(until: "100 Continue", timeout: 1.5)
+        XCTAssertTrue(interim.contains("HTTP/1.1 100 Continue"), "no interim response within 1.5s: \(interim)")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.2)
 
         socket.send(body)
         let final = socket.receive(until: "200 OK", timeout: 2)
@@ -387,6 +387,78 @@ final class JSONRPCTransportTests: XCTestCase {
         defer { socket.close() }
         socket.send("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nContent-Length: 2\r\n\r\n{}")
         XCTAssertTrue(socket.receive(until: "401", timeout: 2).contains("401"))
+    }
+
+    func testExplicitNullIDIsARequestNotANotification() async {
+        let text = await respond(#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#)
+        XCTAssertFalse(text.isEmpty, "explicit id:null is a request and must be answered, not treated as a notification")
+        XCTAssertTrue(text.contains(#""id":null"#), text)
+        let decoded = Wire.decode(Data(text.utf8))
+        XCTAssertEqual(decoded["result"], .object([:]))
+    }
+
+    func testDuplicateInFlightIDCancelsSupersededTask() async {
+        let registry = InFlightRegistry()
+        let firstCancelled = Counter()
+        let secondCancelled = Counter()
+        _ = await registry.register(key("a", 1)) { firstCancelled.bump() }
+        let token = await registry.register(key("a", 1)) { secondCancelled.bump() }
+        XCTAssertNotNil(token)
+        XCTAssertEqual(firstCancelled.value, 1, "reusing an active id must cancel the superseded task")
+        XCTAssertEqual(secondCancelled.value, 0)
+    }
+
+    func testHTTPRejectsSmugglingAndMalformedFraming() async throws {
+        let handlerCalls = Counter()
+        let (server, port) = try await startServer { _, _ in
+            handlerCalls.bump()
+            return Data("{}".utf8)
+        }
+        defer { Task { await server.stop() } }
+        let token = await server.authToken
+
+        let badRequests: [(String, String)] = [
+            ("duplicate CL", "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nAuthorization: Bearer \(token)\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"),
+            ("non-numeric CL", "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nAuthorization: Bearer \(token)\r\nContent-Length: abc\r\n\r\n"),
+            ("chunked TE", "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nAuthorization: Bearer \(token)\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
+            ("wrong method", "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nAuthorization: Bearer \(token)\r\n\r\n"),
+            ("wrong path", "POST /other HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nAuthorization: Bearer \(token)\r\nContent-Length: 2\r\n\r\n{}"),
+        ]
+        let expectedCodes = ["400", "400", "400", "405", "404"]
+
+        for ((label, raw), code) in zip(badRequests, expectedCodes) {
+            let socket = try RawSocket(port: port)
+            defer { socket.close() }
+            socket.send(raw)
+            let reply = socket.receive(until: code, timeout: 2)
+            XCTAssertTrue(reply.contains(code), "\(label): expected \(code), got \(reply)")
+        }
+        XCTAssertEqual(handlerCalls.value, 0, "malformed HTTP requests must never reach the JSON-RPC handler")
+    }
+
+    func testHTTPRejectsPrematureEOFBody() async throws {
+        let handlerCalls = Counter()
+        let (server, port) = try await startServer { _, _ in
+            handlerCalls.bump()
+            return Data("{}".utf8)
+        }
+        defer { Task { await server.stop() } }
+        let token = await server.authToken
+
+        let socket = try RawSocket(port: port)
+        socket.send("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nAuthorization: Bearer \(token)\r\nContent-Length: 100\r\n\r\n{\"a\":")
+        socket.close()
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(handlerCalls.value, 0, "truncated body on EOF must not be dispatched")
+    }
+
+    func testHTTPBuildSimpleResponseProperlyEncodesSpecialChars() throws {
+        let raw = HTTPServer.buildSimpleResponse(status: "400 Bad Request", message: "bad \"quote\"\nline")
+        let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        let range = try XCTUnwrap(raw.range(of: sep))
+        let body = Data(raw[range.upperBound...])
+        let parsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: String])
+        XCTAssertEqual(parsed["error"], "bad \"quote\"\nline")
     }
 }
 

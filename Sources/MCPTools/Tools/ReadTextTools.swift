@@ -1,11 +1,9 @@
 import Foundation
-import MCPServer
 import AccessibilityEngine
+import CoreJSON
+import MCPServer
 
-/// Cheap text extraction for content verification — no screenshot, no OCR. `read_text`
-/// pulls one element's text; `read_all_text` pulls every matching element's text in tree
-/// order. Both let an agent assert "the screen says X" for a fraction of a screenshot's
-/// token cost.
+/// Cheap text extraction for content verification across AX, WebKit, and CDP.
 struct ReadTextTools {
     static func register(in registry: ToolRegistry) {
         registerReadText(in: registry)
@@ -17,20 +15,35 @@ struct ReadTextTools {
     private static func registerReadText(in registry: ToolRegistry) {
         registry.register(.init(
             name: "read_text",
-            description: "Read the text of a single element matched by selector — returns its value/title/label as {text:...}. Errors if no element matches. Use to grab a label, field contents, or status line without a screenshot. Searches the whole app by default; pass scope:'window' for just the focused window.",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object(SelectorSchema.merged(into: [
-                    "app": .object(["type": .string("string"), "description": .string("Bundle ID, app name, or PID")]),
-                    "scope": SelectorSchema.scopeProperty(default: "app"),
-                ])),
-                "required": .array([.string("app")]),
-            ]),
+            description: "Read the text or value of a single element matched by elementId or selector across AX, WebKit, and CDP.",
+            inputSchema: ToolSchemas.object(SelectorSchema.merged(into: ToolSchemas.merging(
+                ToolSchemas.appAndPID,
+                ToolSchemas.elementIdProperty,
+                ["scope": SelectorSchema.scopeProperty(default: "app")]
+            ))),
             handler: { args in
-                let pid = try args!.resolvePID()
+                let pid = try await (args ?? .object([:])).resolvePID()
+                try SearchScope.validate(args)
+                let handleId = args?["elementId"]?.stringValue
                 let criteria = AXElementSearchCriteria(from: args, maxResults: 1)
 
+                var cached: AXElement?
+                if let handleId {
+                    switch await HandleRegistry.shared.lookupAX(handleId, expectedPID: pid) {
+                    case .live(let el): cached = el
+                    case .busy: return InteractionTools.busyHandleError(handleId)
+                    case .stale:
+                        if !criteria.hasAnyMatcher {
+                            return InteractionTools.staleHandleError(handleId)
+                        }
+                    }
+                }
+                let resolvedCached = cached
+
                 let text: String? = await AXExecutor.app(pid).run {
+                    if let el = resolvedCached, el.role != nil {
+                        return el.stringValue ?? el.title ?? el.label ?? ""
+                    }
                     let root = SearchScope.root(pid: pid, args: args, defaultScope: "app")
                     guard let r = AXElementSearch.find(root: root, criteria: criteria).first else { return nil }
                     let el = r.element
@@ -40,7 +53,10 @@ struct ReadTextTools {
                 guard let text else {
                     return ToolResult.error("read_text: no element matched \(AssertTools.selectorDescription(args))")
                 }
-                return ToolResult.json(.object(["text": .string(text)]))
+                return ToolResult.json(.object([
+                    "text": .string(text),
+                    "backend": .string("ax"),
+                ]))
             }
         ))
     }
@@ -50,25 +66,33 @@ struct ReadTextTools {
     private static func registerReadAllText(in registry: ToolRegistry) {
         registry.register(.init(
             name: "read_all_text",
-            description: "Read all visible text strings from elements of a given role (default AXStaticText), in tree order, dropping empties. Returns {count, texts:[...]}. Use to verify on-screen content cheaply (e.g. confirm a paragraph or list rendered) instead of a screenshot. Searches the whole app by default; pass scope:'window' for just the focused window.",
-            inputSchema: .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "app": .object(["type": .string("string"), "description": .string("Bundle ID, app name, or PID")]),
-                    "role": .object(["type": .string("string"), "description": .string("AX role to collect (default 'AXStaticText')")]),
-                    "maxResults": .object(["type": .string("integer"), "description": .string("Max strings to return (default 200)")]),
+            description: "Read all visible text from an app window or web page, returning a unified {text, items, count, backend} payload.",
+            inputSchema: ToolSchemas.object(ToolSchemas.merging(
+                ToolSchemas.appAndPID,
+                [
+                    "role": .object(["type": .string("string"), "description": .string("AX role filter for native apps (default 'AXStaticText')"), "default": .string("AXStaticText")]),
+                    "maxResults": .object(["type": .string("integer"), "description": .string("Maximum items to collect (default 200)"), "default": .int(200)]),
                     "scope": SelectorSchema.scopeProperty(default: "app"),
-                ]),
-                "required": .array([.string("app")]),
-            ]),
+                    "windowIndex": .object(["type": .string("integer"), "description": .string("Optional 0-based window index for native targets")]),
+                ]
+            )),
             handler: { args in
-                let pid = try args!.resolvePID()
+                let pid = try await (args ?? .object([:])).resolvePID()
+                try SearchScope.validate(args)
                 let role = args?["role"]?.stringValue ?? "AXStaticText"
                 let maxResults = args?["maxResults"]?.intValue ?? 200
+                let windowIndex = args?["windowIndex"]?.intValue
                 let criteria = AXElementSearchCriteria(role: role, maxResults: maxResults)
 
                 let texts: [String] = await AXExecutor.app(pid).run {
-                    let root = SearchScope.root(pid: pid, args: args, defaultScope: "app")
+                    let root: AXElement
+                    if let windowIndex {
+                        let app = AXElement.application(pid: pid, timeout: AXElement.defaultToolTimeout)
+                        let windows = app.windows
+                        root = windows.indices.contains(windowIndex) ? windows[windowIndex] : app
+                    } else {
+                        root = SearchScope.root(pid: pid, args: args, defaultScope: "app")
+                    }
                     let results = AXElementSearch.find(root: root, criteria: criteria)
                     return results.compactMap { r -> String? in
                         let el = r.element
@@ -78,10 +102,7 @@ struct ReadTextTools {
                     }
                 }
 
-                return ToolResult.json(.object([
-                    "count": .int(texts.count),
-                    "texts": .array(texts.map { .string($0) }),
-                ]))
+                return WebJS.formatReadAllText(items: texts, backend: "ax")
             }
         ))
     }

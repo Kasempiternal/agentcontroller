@@ -71,6 +71,8 @@ final class WebTrustBoundaryTests: XCTestCase {
                 ])])])
             case "DOM.resolveNode":
                 return .object(["object": .object(["objectId": .string("node-3")])])
+            case "Runtime.callFunctionOn":
+                return .object(["result": .object(["type": .string("boolean"), "value": .bool(true)])])
             case "DOM.getContentQuads":
                 return .object(["quads": .array([.array([10, 10, 110, 10, 110, 40, 10, 40].map { .double($0) })])])
             case "Page.getLayoutMetrics":

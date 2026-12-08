@@ -56,6 +56,7 @@ public actor TTLCache<Value: Sendable> {
     public func invalidate() {
         generation += 1
         entry = nil
+        inFlight?.task.cancel()
         inFlight = nil
     }
 }

@@ -61,7 +61,9 @@ public struct InputSimulator {
 
     public static func doubleClick(at point: CGPoint, pid: pid_t? = nil) {
         click(at: point, clickCount: 1, pid: pid)
+        guard !Task.isCancelled else { return }
         usleep(50_000) // 50ms
+        guard !Task.isCancelled else { return }
         click(at: point, clickCount: 2, pid: pid)
     }
 
@@ -81,6 +83,7 @@ public struct InputSimulator {
         // NOTE: the per-char `usleep` is intentional and now runs on the AXExecutor
         // serial thread (never the MainActor), so it no longer freezes the menu-bar UI.
         for char in text {
+            if Task.isCancelled { break }
             let chars = Array(String(char).utf16)
             guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
                   let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else { continue }
@@ -88,6 +91,7 @@ public struct InputSimulator {
             up.keyboardSetUnicodeString(stringLength: chars.count, unicodeString: chars)
             deliver(down, toPid: pid)
             deliver(up, toPid: pid)
+            if Task.isCancelled { break }
             usleep(1_000)
         }
     }
@@ -192,6 +196,7 @@ public struct InputSimulator {
 
     public static func move(_ plan: DragPlan, steps: ClosedRange<Int>, pid: pid_t? = nil) {
         for i in steps {
+            if Task.isCancelled { break }
             let t = CGFloat(i) / CGFloat(plan.steps)
             let point = CGPoint(
                 x: plan.start.x + (plan.end.x - plan.start.x) * t,
@@ -199,6 +204,7 @@ public struct InputSimulator {
             )
             guard let drag = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: point, mouseButton: .left) else { continue }
             deliver(drag, toPid: pid)
+            if Task.isCancelled { break }
             usleep(plan.stepMicros)
         }
     }
@@ -217,8 +223,11 @@ public struct InputSimulator {
     public static func drag(from start: CGPoint, to end: CGPoint, duration: TimeInterval = 0.3, pid: pid_t? = nil) {
         let plan = DragPlan(from: start, to: end, duration: duration)
         press(plan, pid: pid)
-        for chunk in plan.stepChunks { move(plan, steps: chunk, pid: pid) }
-        release(plan, pid: pid)
+        defer { release(plan, pid: pid) }
+        for chunk in plan.stepChunks {
+            if Task.isCancelled { break }
+            move(plan, steps: chunk, pid: pid)
+        }
     }
 
     // MARK: - Key Code Mapping

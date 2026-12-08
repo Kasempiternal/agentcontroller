@@ -1,24 +1,35 @@
+import CoreJSON
 import Foundation
 import PortOwnership
 
 /// Talks to the AgentController menu-bar app over the same loopback JSON-RPC endpoint the
-/// MCP bridge uses. The CLI is deliberately a *client* of the running app rather than a
-/// second implementation of the tools: there is one Accessibility grant, one Screen
-/// Recording grant, and one Focus Guard, and they belong to the app. A CLI that drove
-/// AXUIElement itself would need its own TCC grants and would sit outside Focus Guard —
-/// which is the one thing this project promises never to happen.
-public struct Endpoint: Equatable {
+/// MCP bridge uses. The CLI is deliberately a client of the running app so one process owns
+/// Accessibility, Screen Recording, and Focus Guard.
+public struct Endpoint: Equatable, Sendable {
     public let port: UInt16
     public let token: String
+    public let pid: pid_t
 
-    /// Always 127.0.0.1: the port is a number by construction, so the file's contents can
-    /// only ever choose which loopback port, never which host.
-    var url: URL {
-        URL(string: "http://127.0.0.1:\(port)/mcp")!
+    public init(port: UInt16, token: String, pid: pid_t = 0) {
+        self.port = port
+        self.token = token
+        self.pid = pid
     }
 
-    public static let portFile = "\(NSHomeDirectory())/.agentcontroller/mcp-port"
-    public static let tokenFile = "\(NSHomeDirectory())/.agentcontroller/mcp-token"
+    /// Always 127.0.0.1: the port is a UInt16 by construction, so file contents can only
+    /// ever choose a loopback port, never a host.
+    public var url: URL {
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = "127.0.0.1"
+        components.port = Int(port)
+        components.path = "/mcp"
+        return components.url ?? URL(fileURLWithPath: "/")
+    }
+
+    public static var endpointFile: String {
+        AgentControllerPaths.endpointFile().path
+    }
 
     public enum Failure: Error, CustomStringConvertible {
         case notRunning
@@ -39,7 +50,7 @@ public struct Endpoint: Equatable {
                 If it is not installed, build it from a checkout with ./build.sh
                 """
             case .unreachable(let detail):
-                return "Cannot reach AgentController on localhost: \(detail)\nThe app may have just restarted — try again."
+                return "Cannot reach AgentController on localhost: \(detail)\nThe app may have just restarted. Try again."
             case .rejected(let code):
                 return code == 401
                     ? "AgentController rejected the auth token (HTTP 401). Restart the app to reissue one."
@@ -52,65 +63,39 @@ public struct Endpoint: Equatable {
         }
     }
 
-    /// Read the port and token the app writes on launch. Both are rewritten on every
-    /// restart, so they are read per invocation and never cached to disk by the CLI.
-    public static func discover(portFile: String = Endpoint.portFile,
-                                tokenFile: String = Endpoint.tokenFile) throws -> Endpoint {
-        guard let port = try? String(contentsOfFile: portFile, encoding: .utf8),
-              let token = try? String(contentsOfFile: tokenFile, encoding: .utf8)
-        else { throw Failure.notRunning }
-        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Parsed, not pasted into the URL: a port file reading "80@attacker.example" made
-        // the request — bearer token included — go to attacker.example.
-        guard let number = UInt16(port.trimmingCharacters(in: .whitespacesAndNewlines)), number > 0,
-              !trimmedToken.isEmpty else { throw Failure.notRunning }
-        return Endpoint(port: number, token: trimmedToken)
+    /// Reads the atomic JSON endpoint record (`~/.agentcontroller/mcp-endpoint.json`).
+    public static func discover(endpointFile: String = Endpoint.endpointFile) throws -> Endpoint {
+        guard let record = AgentControllerPaths.readEndpoint(from: URL(fileURLWithPath: endpointFile)) else {
+            throw Failure.notRunning
+        }
+        return Endpoint(port: record.port, token: record.token, pid: record.pid)
     }
 
-    /// Proxy-free, cache-free: this request carries the bearer token, and
-    /// `URLSession.shared` would hand it to any system proxy that doesn't exempt 127.0.0.1.
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.connectionProxyDictionary = [:]
-        config.urlCache = nil
-        config.httpCookieStorage = nil
-        return URLSession(configuration: config)
-    }()
-
-    /// One JSON-RPC round trip. Synchronous on purpose: a CLI process does one thing and
-    /// exits, so a semaphore around URLSession is simpler than making main async and
-    /// costs nothing here.
-    ///
-    /// `listenerIsOurs` is the check that the process on the port runs as this user; tests
-    /// stand in another user's listener, which they cannot create.
+    /// One JSON-RPC round trip. Synchronous on purpose: a CLI process runs one command and exits.
     public func call(
         method: String,
         params: [String: Any]?,
-        listenerIsOurs: (UInt16) -> Bool = { LoopbackListener.owner(port: $0) != nil }
+        listenerIsOurs: (UInt16) -> Bool = { LoopbackListener.owner(port: $0) != nil },
+        peerVerified: @escaping @Sendable (UInt16) -> Bool = { LoopbackListener.allConnectedPeersBelongToCurrentUserOrClosed(port: $0) }
     ) throws -> [String: Any] {
         var body: [String: Any] = ["jsonrpc": "2.0", "id": 1, "method": method]
         if let params { body["params"] = params }
 
-        // A port the app gave up (it restarted, or its listener died) can be taken by any
-        // account on the Mac, which would then receive the token and the request.
         guard listenerIsOurs(port) else {
             throw Failure.unreachable("nothing running as you is listening on 127.0.0.1:\(port), so the request and its token were not sent")
         }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        // Matches the bridge's ceiling: the longest legitimate calls (wait_for_element,
-        // scroll_until_visible) finish well inside it.
-        request.timeoutInterval = 180
+        let bodyData = try JSONSerialization.data(withJSONObject: body)
+        let request = LoopbackClient.makeRequest(endpoint: self, body: bodyData, timeout: 180)
 
         var result: Result<(Data, HTTPURLResponse), Error>?
         let done = DispatchSemaphore(value: 0)
-        Self.session.dataTask(with: request) { data, response, error in
+        let targetPort = self.port
+        LoopbackClient.sharedSession.dataTask(with: request) { data, response, error in
             if let error {
                 result = .failure(Failure.unreachable(error.localizedDescription))
+            } else if !peerVerified(targetPort) {
+                result = .failure(Failure.unreachable("connected peer on 127.0.0.1:\(targetPort) does not belong to the current user"))
             } else if let data, let http = response as? HTTPURLResponse {
                 result = .success((data, http))
             } else {

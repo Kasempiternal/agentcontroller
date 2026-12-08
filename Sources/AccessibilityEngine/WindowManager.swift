@@ -1,4 +1,5 @@
 import AppKit
+import CoreJSON
 import Foundation
 
 /// Where a window entry came from, which decides what a caller may do with it.
@@ -121,7 +122,7 @@ public struct WindowManager {
     /// is that nobody else waits on it.
     static func withDeadline<T: Sendable>(_ seconds: Double, fallback: T, _ work: @escaping @Sendable () async -> T) async -> T {
         await withCheckedContinuation { continuation in
-            let once = ResumeOnce(continuation)
+            let once = OnceLatch(continuation)
             let timer = Task {
                 // Cancelled by the work finishing first; only an uninterrupted wait is a timeout.
                 guard (try? await AXExecutor.pause(seconds)) != nil else { return }
@@ -131,21 +132,6 @@ public struct WindowManager {
                 once.resume(await work())
                 timer.cancel()
             }
-        }
-    }
-
-    private final class ResumeOnce<T: Sendable>: @unchecked Sendable {
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<T, Never>?
-
-        init(_ continuation: CheckedContinuation<T, Never>) { self.continuation = continuation }
-
-        func resume(_ value: T) {
-            lock.lock()
-            let pending = continuation
-            continuation = nil
-            lock.unlock()
-            pending?.resume(returning: value)
         }
     }
 

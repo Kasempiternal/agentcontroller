@@ -1,3 +1,4 @@
+import CoreJSON
 import Foundation
 @preconcurrency import ScreenCaptureKit
 import AVFoundation
@@ -22,46 +23,7 @@ public enum RecordingLimit {
     }
 }
 
-/// One-shot latch that `wait` can block on with a timeout. `SCRecordingOutputDelegate`
-/// callbacks arrive on an SCK-owned queue at an unspecified moment after `stopCapture`
-/// returns, so the signal may land before or after the waiter arrives, and the timeout
-/// may race the signal: whichever comes first resumes the waiter, exactly once. One
-/// waiter at a time; the latch never resets.
-final class FinishSignal: @unchecked Sendable {
-    private let lock = NSLock()
-    private var signaled = false
-    private var waiter: CheckedContinuation<Bool, Never>?
-
-    func signal() {
-        lock.lock()
-        signaled = true
-        let pending = waiter
-        waiter = nil
-        lock.unlock()
-        pending?.resume(returning: true)
-    }
-
-    /// True if signaled before `timeout` elapsed.
-    func wait(timeout: TimeInterval) async -> Bool {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-            lock.lock()
-            if signaled {
-                lock.unlock()
-                continuation.resume(returning: true)
-                return
-            }
-            waiter = continuation
-            lock.unlock()
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [self] in
-                lock.lock()
-                let pending = waiter
-                waiter = nil
-                lock.unlock()
-                pending?.resume(returning: false)
-            }
-        }
-    }
-}
+typealias FinishSignal = OnceSignal
 
 /// One-at-a-time window video recorder built on SCRecordingOutput (macOS 15+).
 /// `start` wires an SCStream straight to a .mov on disk (no SCStreamOutput / asset-writer
@@ -221,13 +183,43 @@ public actor WindowRecorder {
     }
 
     private static let finalizeTimeout: TimeInterval = 5
+    private static let maxRetainedRecordings = 50
+
+    /// Generates a unique `.mov` URL inside `dir` (millisecond timestamp + short UUID suffix)
+    /// so rapid back-to-back recordings within the same second never collide.
+    static func uniqueRecordingURL(in dir: URL, now: Date = Date()) -> URL {
+        let stampFormatter = DateFormatter()
+        stampFormatter.locale = Locale(identifier: "en_US_POSIX")
+        stampFormatter.dateFormat = "yyyyMMdd-HHmmss-SSS"
+        let suffix = UUID().uuidString.prefix(6).lowercased()
+        return dir.appendingPathComponent("rec-\(stampFormatter.string(from: now))-\(suffix).mov")
+    }
+
+    /// Keeps the recordings folder bounded so automated QA runs do not grow disk indefinitely.
+    static func pruneOldRecordings(in dir: URL, keepLast: Int = maxRetainedRecordings) {
+        guard keepLast >= 0,
+              let entries = try? FileManager.default.contentsOfDirectory(
+                  at: dir,
+                  includingPropertiesForKeys: [.contentModificationDateKey],
+                  options: [.skipsHiddenFiles]
+              ) else { return }
+        let movs = entries.filter { $0.pathExtension.lowercased() == "mov" }
+        guard movs.count > keepLast else { return }
+        let sorted = movs.sorted { a, b in
+            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return da > db
+        }
+        for stale in sorted.dropFirst(keepLast) {
+            try? FileManager.default.removeItem(at: stale)
+        }
+    }
 
     private static func beginSession(window: SCWindow) async throws -> Session {
         let dir = recordingsDirectory
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let stampFormatter = DateFormatter()
-        stampFormatter.dateFormat = "yyyyMMdd-HHmmss"
-        let url = dir.appendingPathComponent("rec-\(stampFormatter.string(from: Date())).mov")
+        pruneOldRecordings(in: dir)
+        let url = uniqueRecordingURL(in: dir)
 
         let filter = SCContentFilter(desktopIndependentWindow: window)
         // The display's own scale, held to what H.264 can encode: a window spanning a 5K
@@ -268,10 +260,9 @@ public actor WindowRecorder {
 /// Callable from AppDelegate on any supported macOS: `WindowRecorder` itself is
 /// macOS 15+, and a call site would otherwise need its own availability check.
 public enum RecordingShutdown {
-    /// Blocks (bounded) until a live recording is finalized. `applicationWillTerminate`
-    /// is synchronous and the process exits as soon as it returns, so a fire-and-forget
-    /// `Task` would never get to write the moov atom.
-    public static func finalizeActiveRecording(timeout: TimeInterval = 3) {
+    /// Blocks (bounded) until a live recording is finalized. Must exceed `finalizeTimeout` (5s)
+    /// so app termination does not truncate a valid moov-atom flush.
+    public static func finalizeActiveRecording(timeout: TimeInterval = 6) {
         guard #available(macOS 15.0, *) else { return }
         let done = DispatchSemaphore(value: 0)
         Task.detached {

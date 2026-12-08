@@ -100,9 +100,9 @@ final class AttachedChromeEndToEndTests: XCTestCase {
         throw XCTSkip("Chrome never reported \(url)")
     }
 
-    private func call(_ name: String, _ args: [String: JSONValue]) async throws -> JSONValue {
+    private func call(_ name: String, _ args: [String: JSONValue], pageHint: URL? = nil) async throws -> JSONValue {
         await ProbeCache.shared.reset()
-        let routed = await BackendRouter.dispatch(name: name, arguments: .object(args))
+        let routed = await BackendRouter.dispatch(name: name, arguments: .object(args), pageHint: pageHint)
         return try XCTUnwrap(routed, "\(name) was not routed")
     }
 
@@ -126,20 +126,18 @@ final class AttachedChromeEndToEndTests: XCTestCase {
         let listed = try await ChromeLauncher.listPages(port: port)
         XCTAssertEqual(listed.first?.url, gamma, "fixture assumption: the newest tab is listed first")
 
-        let rewritten = BrowserRouting.browserArguments(
+        let chrome = BrowserTarget(bundleId: "com.google.Chrome", name: "Google Chrome", appURL: URL(fileURLWithPath: "/Applications/Google Chrome.app"))
+        let rewritten = TargetResolver.browserArguments(
             .object(["app": .string("chrome"), "url": .string(beta)]),
-            browser: BrowserTarget(bundleId: "com.google.Chrome", name: "Google Chrome", appURL: URL(fileURLWithPath: "/Applications/Google Chrome.app")),
-            page: URL(string: beta)!)
-        let snapshot = text(try await call("snapshot", rewritten.objectValue ?? [:]))
+            browser: chrome)
+        let snapshot = text(try await call("snapshot", rewritten.objectValue ?? [:], pageHint: URL(string: beta)))
         XCTAssertTrue(snapshot.contains("Beta only"), snapshot)
         XCTAssertFalse(snapshot.contains("Gamma decoy") || snapshot.contains("Alpha only"), "read the wrong tab: \(snapshot)")
 
-        // A second page in the same Chrome is a session of its own, not the first one reused.
-        let other = BrowserRouting.browserArguments(
+        let other = TargetResolver.browserArguments(
             .object(["app": .string("chrome"), "url": .string(alpha)]),
-            browser: BrowserTarget(bundleId: "com.google.Chrome", name: "Google Chrome", appURL: URL(fileURLWithPath: "/Applications/Google Chrome.app")),
-            page: URL(string: alpha)!)
-        let second = text(try await call("snapshot", other.objectValue ?? [:]))
+            browser: chrome)
+        let second = text(try await call("snapshot", other.objectValue ?? [:], pageHint: URL(string: alpha)))
         XCTAssertTrue(second.contains("Alpha only"), second)
         XCTAssertFalse(second.contains("Beta only"), second)
     }
@@ -154,11 +152,10 @@ final class AttachedChromeEndToEndTests: XCTestCase {
         try await userOpens(beta)
         try await userOpens(gamma)
 
-        let rewritten = BrowserRouting.browserArguments(
+        let rewritten = TargetResolver.browserArguments(
             .object(["app": .string("chrome"), "url": .string(beta)]),
-            browser: BrowserTarget(bundleId: "com.google.Chrome", name: "Google Chrome", appURL: URL(fileURLWithPath: "/Applications/Google Chrome.app")),
-            page: URL(string: beta)!)
-        let first = text(try await call("snapshot", rewritten.objectValue ?? [:]))
+            browser: BrowserTarget(bundleId: "com.google.Chrome", name: "Google Chrome", appURL: URL(fileURLWithPath: "/Applications/Google Chrome.app")))
+        let first = text(try await call("snapshot", rewritten.objectValue ?? [:], pageHint: URL(string: beta)))
         XCTAssertTrue(first.contains("Beta only"), first)
 
         let waitsBefore = await WebCDPBackend.shared.settleRounds
@@ -178,11 +175,10 @@ final class AttachedChromeEndToEndTests: XCTestCase {
         try await userOpens(beta)
         let chrome = BrowserTarget(bundleId: "com.google.Chrome", name: "Google Chrome", appURL: URL(fileURLWithPath: "/Applications/Google Chrome.app"))
         func opened(_ url: String) -> [String: JSONValue] {
-            BrowserRouting.browserArguments(.object(["app": .string("chrome"), "url": .string(url)]),
-                                            browser: chrome, page: URL(string: url)!).objectValue ?? [:]
+            TargetResolver.browserArguments(.object(["app": .string("chrome"), "url": .string(url)]), browser: chrome).objectValue ?? [:]
         }
-        _ = try await RequestContext.$clientID.withValue("session-a") { try await call("snapshot", opened(alpha)) }
-        _ = try await RequestContext.$clientID.withValue("session-b") { try await call("snapshot", opened(beta)) }
+        _ = try await RequestContext.$clientID.withValue("session-a") { try await call("snapshot", opened(alpha), pageHint: URL(string: alpha)) }
+        _ = try await RequestContext.$clientID.withValue("session-b") { try await call("snapshot", opened(beta), pageHint: URL(string: beta)) }
 
         let a = try await RequestContext.$clientID.withValue("session-a") { text(try await call("snapshot", ["app": .string("com.google.Chrome")])) }
         let b = try await RequestContext.$clientID.withValue("session-b") { text(try await call("snapshot", ["app": .string("com.google.Chrome")])) }
@@ -213,7 +209,8 @@ final class AttachedChromeEndToEndTests: XCTestCase {
         await ProbeCache.shared.reset()
         let routed = await BackendRouter.dispatch(
             name: "snapshot",
-            arguments: .object(["app": .string("com.google.Chrome"), BrowserRouting.pageURLKey: .string(missing)]))
+            arguments: .object(["app": .string("com.google.Chrome")]),
+            pageHint: URL(string: missing))
         XCTAssertNil(routed, "the router answered from a tab that is not the requested page: \(routed.map(text) ?? "")")
     }
 

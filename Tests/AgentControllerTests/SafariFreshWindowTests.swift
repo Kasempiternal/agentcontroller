@@ -185,7 +185,7 @@ final class SafariFreshWindowTests: XCTestCase {
         XCTAssertEqual(outcome.agentWindow, .init(id: 1001, created: true, because: .fullScreen))
         XCTAssertTrue(outcome.loaded)
         XCTAssertEqual(SafariAgentWindows.shared.entry(forPID: fake.pid), .init(id: 1001, because: .fullScreen))
-        let notice = BrowserRouting.navigationNotice(page: page, browser: "Safari", outcome: outcome)
+        let notice = TargetResolver.navigationNotice(page: page, browser: "Safari", outcome: outcome)
         XCTAssertTrue(notice.contains("NEW normal Safari window (id 1001)"), notice)
         XCTAssertTrue(notice.contains("full screen"), notice)
         XCTAssertTrue(notice.contains("The user's own window was not touched"), notice)
@@ -200,7 +200,7 @@ final class SafariFreshWindowTests: XCTestCase {
 
         XCTAssertEqual(fake.calls, [.open("https://example.com/a"), .navigate(1001, "https://example.com/b")])
         XCTAssertEqual(second.agentWindow, .init(id: 1001, created: false, because: .otherSpace))
-        XCTAssertTrue(BrowserRouting.navigationNotice(page: other, browser: "Safari", outcome: second).contains("opened earlier (id 1001)"))
+        XCTAssertTrue(TargetResolver.navigationNotice(page: other, browser: "Safari", outcome: second).contains("opened earlier (id 1001)"))
 
         let again = try await XCTUnwrapAsync(await SafariWindows.navigate(other, in: Self.safari, timeout: 2))
         XCTAssertEqual(fake.calls.count, 2, "the page is already showing in that window: no script at all")
@@ -310,7 +310,7 @@ final class SafariFreshWindowTests: XCTestCase {
     func testTheFallbackIsPartOfTheNoticeTheAgentReads() {
         let outcome = BrowserNavigator.Outcome(
             pid: 1, loaded: true, pageURL: "https://example.com/a", waitedMs: 120, wasFrontmost: false, fallbackNote: "No window of its own was used.")
-        let notice = BrowserRouting.navigationNotice(page: page, browser: "Safari", outcome: outcome)
+        let notice = TargetResolver.navigationNotice(page: page, browser: "Safari", outcome: outcome)
         XCTAssertEqual(notice, "Opened https://example.com/a in Safari (background, loaded in 120ms). No window of its own was used.")
     }
 
@@ -318,12 +318,12 @@ final class SafariFreshWindowTests: XCTestCase {
 
     func testASnapshotOfASafariPageInAFullScreenSafariIsRewrittenAndSaysWhichWindow() async throws {
         fake.front = state(.fullScreen)
-        for tool in ["snapshot", "screenshot_window", "read_all_text"] {
+        for tool in ["snapshot", "screenshot_window", "read_all_text", "assert_visible"] {
             SafariAgentWindows.shared.removeAll()
             fake.reset()
-            let prepared = try await BrowserRouting.prepare(
+            let resolved = try await TargetResolver.resolve(
                 name: tool, arguments: .object(["app": .string("Safari"), "url": .string("https://example.com/a")]))
-            guard case .rewritten(let args, let notice) = prepared else { return XCTFail("\(tool): \(prepared)") }
+            guard case .native(let args, _, let notice) = resolved else { return XCTFail("\(tool): \(resolved)") }
             XCTAssertEqual(args["app"]?.stringValue, "com.apple.Safari", tool)
             XCTAssertEqual(fake.calls, [.open("https://example.com/a")], tool)
             XCTAssertTrue(notice?.contains("(id 1001)") ?? false, "\(tool): \(notice ?? "nil")")

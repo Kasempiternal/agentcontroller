@@ -211,9 +211,9 @@ public struct AXElementSearch {
             [(root, "", -1, 0)]
         var head = 0
 
-        // Cycle / explosion guard: stop revisiting the same element (keyed by AX element
-        // identity hash) and cap total nodes visited.
-        var visited = Set<Int>()
+        // Cycle / explosion guard: hash-bucketed CFEqual check prevents dropping a distinct
+        // subtree on a 64-bit CFHash collision while keeping O(1) average lookup.
+        var visitedBuckets: [Int: [AXUIElement]] = [:]
         var nodesVisited = 0
         var unreadable = 0
         var rootUnreadable = false
@@ -229,7 +229,11 @@ public struct AXElementSearch {
             let (element, parentPath, siblingIndex, depth) = queue[head]
             head += 1
 
-            if !visited.insert(Int(bitPattern: CFHash(element.ref))).inserted { continue }
+            let hash = Int(bitPattern: CFHash(element.ref))
+            if let bucket = visitedBuckets[hash], bucket.contains(where: { CFEqual($0, element.ref) }) {
+                continue
+            }
+            visitedBuckets[hash, default: []].append(element.ref)
             nodesVisited += 1
 
             // Single batched read per node, reused for matching, this node's path label,

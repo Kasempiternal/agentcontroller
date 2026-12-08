@@ -51,14 +51,20 @@ public enum BrowserResolver {
         return BrowserTarget(bundleId: bundleId, name: displayName(appURL), appURL: appURL)
     }
 
+    /// Resolve a spoken browser alias or mixed-case bundle ID to its canonical bundle identifier,
+    /// regardless of whether the browser is currently installed.
+    public static func canonicalBundleId(for raw: String) -> String? {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let mapped = aliases[key] { return mapped }
+        return AppCatalog.browserBundles.first { $0.lowercased() == key }
+    }
+
     /// Resolve a user-facing browser name, bundle id or "default". nil = not an
     /// installed browser.
     public static func named(_ raw: String) -> BrowserTarget? {
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if key.isEmpty || key == "default" || key == "system" { return systemDefault() }
-        let bundleId = aliases[key]
-            ?? (AppCatalog.chromiumBundles.first { $0.lowercased() == key })
-        guard let bundleId,
+        guard let bundleId = canonicalBundleId(for: raw),
               let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) else {
             return nil
         }
@@ -68,7 +74,7 @@ public enum BrowserResolver {
     /// Is this `app` value naming a browser (by name or bundle id)?
     public static func isBrowserName(_ raw: String) -> Bool {
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return aliases[key] != nil || AppCatalog.chromiumBundles.contains { $0.lowercased() == key }
+        return aliases[key] != nil || AppCatalog.browserBundles.contains { $0.lowercased() == key }
     }
 
     /// Decide where a web request goes.

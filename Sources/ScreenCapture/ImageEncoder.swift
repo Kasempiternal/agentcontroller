@@ -15,14 +15,6 @@ public struct ImageEncoder {
         return rep.representation(using: .jpeg, properties: [.compressionFactor: q]) ?? Data()
     }
 
-    public static func base64PNG(from image: CGImage) -> String {
-        pngData(from: image).base64EncodedString()
-    }
-
-    public static func base64PNG(from data: Data) -> String {
-        data.base64EncodedString()
-    }
-
     /// Downscale so the longest side is at most `longestSide` px, preserving aspect ratio.
     /// Returns the original image untouched when it already fits (no needless redraw).
     public static func downscaled(_ image: CGImage, longestSide: Int) -> CGImage {
@@ -36,17 +28,26 @@ public struct ImageEncoder {
         let newW = max(1, Int((CGFloat(w) * scale).rounded()))
         let newH = max(1, Int((CGFloat(h) * scale).rounded()))
 
-        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
-        guard let ctx = CGContext(
+        let preferredSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        let context = CGContext(
             data: nil,
             width: newW,
             height: newH,
             bitsPerComponent: 8,
             bytesPerRow: 0,
-            space: colorSpace,
+            space: preferredSpace,
             bitmapInfo: bitmapInfo
-        ) else { return image }
+        ) ?? CGContext(
+            data: nil,
+            width: newW,
+            height: newH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo
+        )
+        guard let ctx = context else { return image }
 
         ctx.interpolationQuality = .high
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: newW, height: newH))
@@ -81,16 +82,18 @@ public struct ImageEncoder {
     }
 }
 
-public enum ImageFormat: Sendable {
+public enum ImageFormat: Sendable, Equatable {
     case png
     case jpeg
 
-    /// Parse a tool-supplied format string. Defaults to JPEG (the agent-friendly choice).
-    public static func parse(_ raw: String?) -> ImageFormat {
-        switch raw?.lowercased() {
+    /// Parse a tool-supplied format string, returning `nil` on unrecognized non-empty values.
+    /// Absent or empty values default to JPEG.
+    public static func parse(_ raw: String?) -> ImageFormat? {
+        guard let raw, !raw.isEmpty else { return .jpeg }
+        switch raw.lowercased() {
         case "png": return .png
         case "jpeg", "jpg": return .jpeg
-        default: return .jpeg
+        default: return nil
         }
     }
 }

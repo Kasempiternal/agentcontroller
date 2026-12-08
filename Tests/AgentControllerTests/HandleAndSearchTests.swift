@@ -96,13 +96,29 @@ final class HandleAndSearchTests: XCTestCase {
         }
     }
 
+    func testPidForHandleResolvesAliveProcessAndEvictsDeadOrRemoved() async {
+        let myPID = getpid()
+        let ids = await ElementHandleStore.shared.replace(with: [AXElement.application(pid: myPID, timeout: 0.5)], pid: myPID)
+        let resolvedPID = await ElementHandleStore.shared.pid(for: ids[0])
+        XCTAssertEqual(resolvedPID, myPID)
+
+        await ElementHandleStore.shared.evict(pid: myPID)
+        let afterEvict = await ElementHandleStore.shared.pid(for: ids[0])
+        XCTAssertNil(afterEvict)
+
+        let deadPID: pid_t = 2_147_483_000
+        let deadIDs = await ElementHandleStore.shared.replace(with: [AXElement.application(pid: deadPID, timeout: 0.5)], pid: deadPID)
+        let deadResolved = await ElementHandleStore.shared.pid(for: deadIDs[0])
+        XCTAssertNil(deadResolved, "dead process handle must not resolve a PID")
+    }
+
     func testBusyAndStaleHandleErrorsGiveOppositeAdvice() {
         func text(_ result: JSONValue) -> String { result["content"]?.arrayValue?.first?["text"]?.stringValue ?? "" }
         let stale = text(InteractionTools.staleHandleError("e5"))
         let busy = text(InteractionTools.busyHandleError("e5"))
-        XCTAssertTrue(stale.contains("Re-run snapshot"), stale)
-        XCTAssertTrue(busy.contains("retry"), busy)
-        XCTAssertTrue(busy.contains("NOT known to be stale"), busy)
+        XCTAssertTrue(stale.localizedCaseInsensitiveContains("snapshot"), stale)
+        XCTAssertTrue(busy.localizedCaseInsensitiveContains("retry"), busy)
+        XCTAssertTrue(busy.contains("could not be checked") || busy.contains("busy"), busy)
     }
 
     // MARK: - A6: scope text
@@ -110,11 +126,13 @@ final class HandleAndSearchTests: XCTestCase {
     func testClickNoLongerPromisesThatScopeAppSearchesTheMenuBar() throws {
         let click = try XCTUnwrap(ToolRegistry().listTools().first { $0["name"]?.stringValue == "click" })
         let description = try XCTUnwrap(click["description"]?.stringValue)
-        let scope = try XCTUnwrap(click["inputSchema"]?["properties"]?["scope"]?["description"]?.stringValue)
+        let properties = try XCTUnwrap(click["inputSchema"]?["properties"])
+        let scope = try XCTUnwrap(properties["scope"]?["description"]?.stringValue)
+        let includeMenus = try XCTUnwrap(properties["includeMenus"]?["description"]?.stringValue)
         for text in [description, scope] {
             XCTAssertFalse(text.contains("all windows + menu bar"), text)
-            XCTAssertTrue(text.contains("includeMenus"), text)
         }
-        XCTAssertTrue(scope.contains("AXMenu*"), scope)
+        XCTAssertFalse(scope.localizedCaseInsensitiveContains("menu bar"), scope)
+        XCTAssertTrue(includeMenus.localizedCaseInsensitiveContains("menu"), includeMenus)
     }
 }

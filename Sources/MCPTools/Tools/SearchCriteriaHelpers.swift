@@ -32,19 +32,19 @@ extension AXElementSearchCriteria {
 /// the agent (previously `labelContains`/`descriptionContains` worked in the engine but
 /// were hidden from most tools' inputSchema). Spread these into a tool's `properties`.
 public enum SelectorSchema {
-    /// The full set of element-matcher properties.
+    /// The full set of element-matcher properties matching `contracts/desktop-tools.json`.
     public static var properties: [String: JSONValue] {
         [
-            "role": .object(["type": .string("string"), "description": .string("AX role (e.g. 'AXButton', 'AXTextField', 'AXStaticText')")]),
-            "title": .object(["type": .string("string"), "description": .string("Exact AXTitle match")]),
-            "titleContains": .object(["type": .string("string"), "description": .string("Partial AXTitle match (case-insensitive)")]),
-            "identifier": .object(["type": .string("string"), "description": .string("Accessibility identifier (.accessibilityIdentifier in SwiftUI)")]),
-            "value": .object(["type": .string("string"), "description": .string("Element AXValue")]),
-            "description": .object(["type": .string("string"), "description": .string("Exact AXDescription match (SwiftUI Button labels often land here)")]),
-            "descriptionContains": .object(["type": .string("string"), "description": .string("Partial AXDescription match (case-insensitive)")]),
-            "labelContains": .object(["type": .string("string"), "description": .string("Substring across title/description/help/value — use when you see the text but don't know which AX attribute carries it")]),
-            "index": .object(["type": .string("integer"), "description": .string("0-based index to pick the Nth of several identical matches (default first)")]),
-            "includeMenus": .object(["type": .string("boolean"), "description": .string("With scope 'app': also search the menu bar. Off by default, because closed menu items (every 'Save', 'Close', 'Copy') would otherwise match; a role starting with 'AXMenu' turns it on implicitly.")]),
+            "role": .object(["type": .string("string"), "description": .string("Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField')")]),
+            "title": .object(["type": .string("string"), "description": .string("Exact title match")]),
+            "titleContains": .object(["type": .string("string"), "description": .string("Case-insensitive substring match on title")]),
+            "identifier": .object(["type": .string("string"), "description": .string("Accessibility identifier or DOM id/data-testid")]),
+            "value": .object(["type": .string("string"), "description": .string("Element value match")]),
+            "description": .object(["type": .string("string"), "description": .string("Exact description/aria-label match")]),
+            "descriptionContains": .object(["type": .string("string"), "description": .string("Case-insensitive substring match on description")]),
+            "labelContains": .object(["type": .string("string"), "description": .string("Case-insensitive substring match across title, description, help, and value")]),
+            "index": .object(["type": .string("integer"), "description": .string("0-based index when multiple elements match (default 0)")]),
+            "includeMenus": .object(["type": .string("boolean"), "description": .string("Include menu bar items in app-scoped AX searches"), "default": .bool(false)]),
         ]
     }
 
@@ -55,33 +55,43 @@ public enum SelectorSchema {
         return out
     }
 
-    /// Schema fragment for the shared `scope` param. Interaction tools default to
-    /// 'window'; assertion/inspection tools default to 'app' (a QA check should see the
-    /// whole app unless deliberately narrowed).
+    /// Schema fragment for the shared `scope` param.
     public static func scopeProperty(default def: String) -> JSONValue {
         .object([
             "type": .string("string"),
             "enum": .array([.string("window"), .string("app")]),
-            "description": .string("Search scope: 'window' (focused window only — faster) or 'app' (all windows; the menu bar only with includeMenus). Default '\(def)'."),
+            "default": .string(def),
+            "description": .string("Search scope: 'window' (focused window) or 'app' (all windows). Default '\(def)'"),
         ])
     }
 }
 
 /// Shared scope handling for every tool that searches the AX tree.
 enum SearchScope {
-    /// Resolve the BFS root honoring the `scope` arg: 'app' searches from the app root,
-    /// 'window' from the app's focused window. Each app keeps its own focused window even
-    /// while in the background, so 'window' works without the app being frontmost.
-    ///
-    /// An application root is not walked as-is: `AXElementSearch` expands it to the app's
-    /// windows plus its focused window and skips the menu bar unless the criteria ask for
-    /// it (`includeMenus` or an AXMenu* role), so 'app' means "everything on screen", not
-    /// "everything on screen and every menu item that could ever be opened".
+    /// Fail-closed validation for `scope` enum parameter ('window' or 'app').
+    static func validate(_ args: JSONValue?) throws {
+        guard let raw = args?["scope"]?.stringValue else { return }
+        let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard lowered == "window" || lowered == "app" else {
+            throw ToolError.invalidParameter("scope must be 'window' or 'app', got '\(raw)'")
+        }
+    }
+
+    /// Fail-closed validation for snapshot `mode` enum parameter ('interactive' or 'all').
+    static func parseSnapshotMode(_ args: JSONValue?) throws -> Bool {
+        guard let raw = args?["mode"]?.stringValue else { return true }
+        let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lowered {
+        case "interactive": return true
+        case "all": return false
+        default:
+            throw ToolError.invalidParameter("mode must be 'interactive' or 'all', got '\(raw)'")
+        }
+    }
+
     static func root(pid: pid_t, args: JSONValue?, defaultScope: String) -> AXElement {
         let appElement = AXElement.application(pid: pid, timeout: AXElement.defaultToolTimeout)
-        let scope = args?["scope"]?.stringValue ?? defaultScope
-        // A Safari window the user has full screen or on another Space is not the page the agent
-        // is working on; its own window is (SafariWindows).
+        let scope = args?["scope"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? defaultScope
         if let standIn = SafariWindows.agentStandIn(of: appElement, pid: pid) { return standIn }
         if scope == "app" { return appElement }
         return appElement.focusedWindow ?? appElement

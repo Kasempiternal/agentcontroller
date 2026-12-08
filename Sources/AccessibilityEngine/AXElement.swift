@@ -1,6 +1,6 @@
 import ApplicationServices
 import Foundation
-import MCPServer
+import CoreJSON
 
 public final class AXElement: @unchecked Sendable {
     /// Default AX messaging timeout for tool-handler app elements. Low enough that a
@@ -126,8 +126,21 @@ public final class AXElement: @unchecked Sendable {
         return value as? T
     }
 
+    private func guardedAction(_ call: () -> AXError) -> Bool {
+        let pid = breakerPID
+        if let pid, AXStallBreaker.shared.isOpen(pid: pid) { return false }
+        let started = AXTransientRetry.nowNanos()
+        let result = call()
+        if result == .success { return true }
+        let elapsed = AXTransientRetry.nowNanos() &- started
+        if AXTransientRetry.isStall(result: result, elapsedNanos: elapsed), let pid {
+            AXStallBreaker.shared.trip(pid: pid)
+        }
+        return false
+    }
+
     public func setAttribute(_ name: String, value: CFTypeRef) -> Bool {
-        AXUIElementSetAttributeValue(ref, name as CFString, value) == .success
+        guardedAction { AXUIElementSetAttributeValue(ref, name as CFString, value) }
     }
 
     /// Batched multi-attribute read via AXUIElementCopyMultipleAttributeValues.
@@ -242,7 +255,7 @@ public final class AXElement: @unchecked Sendable {
     }
 
     public func performAction(_ name: String) -> Bool {
-        AXUIElementPerformAction(ref, name as CFString) == .success
+        guardedAction { AXUIElementPerformAction(ref, name as CFString) }
     }
 
     public func press() -> Bool { performAction(kAXPressAction) }
@@ -254,38 +267,8 @@ public final class AXElement: @unchecked Sendable {
     // MARK: - Attribute Names
 
     public var attributeNames: [String] {
-        var names: CFArray?
-        let result = AXUIElementCopyAttributeNames(ref, &names)
-        guard result == .success, let names else { return [] }
+        let names: CFArray? = guardedRead { AXUIElementCopyAttributeNames(ref, &$0) }
         return names as? [String] ?? []
-    }
-
-    // MARK: - JSON Serialization
-
-    public func toJSON(maxDepth: Int = 3, currentDepth: Int = 0) -> [String: Any] {
-        var dict: [String: Any] = [:]
-        dict["role"] = role ?? "unknown"
-        if let t = title, !t.isEmpty { dict["title"] = t }
-        if let id = identifier, !id.isEmpty { dict["identifier"] = id }
-        if let v = stringValue, !v.isEmpty { dict["value"] = v }
-        if let l = label, !l.isEmpty { dict["description"] = l }
-        if let rd = roleDescription, !rd.isEmpty { dict["roleDescription"] = rd }
-        if let pos = position { dict["position"] = ["x": pos.x, "y": pos.y] }
-        if let sz = size { dict["size"] = ["width": sz.width, "height": sz.height] }
-        dict["enabled"] = isEnabled
-        if isFocused { dict["focused"] = true }
-
-        let actions = actionNames
-        if !actions.isEmpty { dict["actions"] = actions }
-
-        if currentDepth < maxDepth {
-            let kids = children
-            if !kids.isEmpty {
-                dict["children"] = kids.map { $0.toJSON(maxDepth: maxDepth, currentDepth: currentDepth + 1) }
-            }
-        }
-
-        return dict
     }
 }
 

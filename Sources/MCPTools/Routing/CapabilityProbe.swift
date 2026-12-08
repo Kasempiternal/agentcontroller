@@ -13,7 +13,7 @@ public enum CapabilityProbe {
                 headless: true
             )
         }
-        if identity.bundleHint?.lowercased() == WebKitTarget.name {
+        if identity.bundleHint?.lowercased() == WebKitTarget.name || identity.raw.lowercased() == WebKitTarget.name {
             return CapabilityRecord(
                 target: identity.raw,
                 backend: .webkit,
@@ -86,7 +86,7 @@ public enum CapabilityProbe {
 
     private static func probeCDP(_ identity: TargetIdentity, seed: CapabilityRecord) async -> CapabilityRecord {
         var record = seed
-        let avail = await WebCDPBackend.shared.inspectAvailability()
+        let avail = await WebCDPBackend.shared.inspectAvailability(forBundleId: identity.bundleHint)
         if let binary = avail.binary {
             record.extras["chromeBinary"] = .string(binary)
         }

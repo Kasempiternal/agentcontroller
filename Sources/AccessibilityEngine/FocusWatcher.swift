@@ -54,6 +54,7 @@ public final class FocusWatcher: @unchecked Sendable {
     ]
 
     private let lock = NSLock()
+    private let isAlive: @Sendable (pid_t) -> Bool
     private var drivenPIDs: Set<pid_t> = []
     private var expectedActivations: Set<pid_t> = []
     private var lastDispatchAt: Date?
@@ -61,6 +62,10 @@ public final class FocusWatcher: @unchecked Sendable {
     private var pendingIncident: String?
     private var handoffs: [String: (at: Date, selfActivates: Bool)] = [:]
     private var observer: NSObjectProtocol?
+
+    init(isAlive: @escaping @Sendable (pid_t) -> Bool = { AXElement.isProcessAlive($0) }) {
+        self.isAlive = isAlive
+    }
 
     /// Pure attribution rule, extracted so it is testable headless (no AX, no
     /// NSWorkspace). Returns true when the activation should be treated as
@@ -143,9 +148,30 @@ public final class FocusWatcher: @unchecked Sendable {
     /// actually drives something.
     public func noteDriven(pid: pid_t) {
         lock.lock()
+        pruneLocked(now: Date())
         drivenPIDs.insert(pid)
         lock.unlock()
         startIfNeeded()
+    }
+
+    /// Removes exited PIDs from `drivenPIDs` and `expectedActivations`, and expired
+    /// entries from `handoffs`, preventing PID-reuse false positives.
+    func pruneExitedPIDs(now: Date = Date()) {
+        lock.lock()
+        pruneLocked(now: now)
+        lock.unlock()
+    }
+
+    var trackedDrivenPIDs: Set<pid_t> {
+        lock.lock()
+        defer { lock.unlock() }
+        return drivenPIDs
+    }
+
+    private func pruneLocked(now: Date) {
+        drivenPIDs = drivenPIDs.filter { isAlive($0) }
+        expectedActivations = expectedActivations.filter { isAlive($0) }
+        handoffs = handoffs.filter { now.timeIntervalSince($0.value.at) <= Self.handoffWindow * 2 }
     }
 
     /// Bump the activity clock. Called once per tool dispatch.
@@ -195,14 +221,16 @@ public final class FocusWatcher: @unchecked Sendable {
 
     private func handleActivation(of app: NSRunningApplication) {
         let pid = app.processIdentifier
+        let now = Date()
 
         lock.lock()
+        pruneLocked(now: now)
         let expected = expectedActivations.remove(pid) != nil
-        let elapsed = lastDispatchAt.map { Date().timeIntervalSince($0) }
+        let elapsed = lastDispatchAt.map { now.timeIntervalSince($0) }
         // Used by the one activation that follows the hand-off; a later click on the browser is
         // the user's.
         let handoff = app.bundleIdentifier.flatMap { handoffs.removeValue(forKey: $0) }
-        let handedOff = handoff.map { Date().timeIntervalSince($0.at) <= Self.handoffWindow } ?? false
+        let handedOff = handoff.map { now.timeIntervalSince($0.at) <= Self.handoffWindow } ?? false
         let stolen = Self.isStolenFocus(
             activatedPID: pid,
             drivenPIDs: drivenPIDs,

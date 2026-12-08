@@ -1,3 +1,4 @@
+import CoreJSON
 import Foundation
 
 /// Caps how many gated jobs run at once and queues the rest in arrival order. Ungated jobs
@@ -49,14 +50,9 @@ public final class BoundedDispatcher: @unchecked Sendable {
     }
 
     private func makeDone() -> () -> Void {
-        let once = NSLock()
-        var called = false
+        let once = OnceFlag()
         return { [self] in
-            once.lock()
-            let first = !called
-            called = true
-            once.unlock()
-            if first { finishOne() }
+            if once.claim() { finishOne() }
         }
     }
 

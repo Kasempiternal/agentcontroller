@@ -17,16 +17,20 @@ enum AttachedChrome {
 
     static func port(for browser: BrowserTarget) async -> UInt16? {
         if let resolverOverride { return await resolverOverride(browser) }
-        guard AppCatalog.chromiumCDPBundles.contains(browser.bundleId) else { return nil }
-        if let cached = cache.lookup(bundleId: browser.bundleId) { return cached }
+        return await port(forBundleId: browser.bundleId)
+    }
+
+    static func port(forBundleId bundleId: String) async -> UInt16? {
+        guard AppCatalog.chromiumCDPBundles.contains(bundleId) else { return nil }
+        if let cached = cache.lookup(bundleId: bundleId) { return cached }
         // Whose socket it is settles that it is this browser's DevTools port; no HTTP round trip,
         // whose short timeout a busy or just-started Chrome missed, sending the page back to
         // LaunchServices.
         for port in ChromeLauncher.candidatePorts() {
             guard await SocketProbe.connectAsync(port: port, timeoutMs: 250),
-                  let pid = LoopbackListener.owners(port: port).first(where: { bundleIdentifier(of: $0) == browser.bundleId })
+                  let pid = LoopbackListener.owners(port: port).first(where: { bundleIdentifier(of: $0) == bundleId })
             else { continue }
-            cache.store(bundleId: browser.bundleId, port: port, pid: pid)
+            cache.store(bundleId: bundleId, port: port, pid: pid)
             return port
         }
         return nil

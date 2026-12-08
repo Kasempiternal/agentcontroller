@@ -4,15 +4,25 @@ import Foundation
 /// async function (`callAsyncJavaScript`): agent-supplied values arrive as arguments, never spliced
 /// into the source, and every script returns a JSON string.
 enum WebKitScripts {
-    /// Collects the page's elements into `window.__ac` (an isolated world: the page cannot see it) and
-    /// returns them with their role, label, state and frame. `gen` changes on every snapshot, so an id
-    /// from an older one is refused instead of landing on a different element.
+    /// Collects the page's elements into `window.__ac` (an isolated world: the page cannot see it).
+    /// When `commitHandles` is true (default for `snapshot` and matched queries), bumps `ac.gen`
+    /// and replaces `ac.nodes`. When `commitHandles` is false (used by `assert_not_visible`,
+    /// polling ticks, and selector-based actions), stores elements in `ac.scratch` without mutating
+    /// `ac.gen` or `ac.nodes`, so live snapshot `elementId`s are never invalidated.
     static let snapshot = """
     const INTERACTIVE = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=link],[role=tab],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=checkbox],[role=radio],[role=switch],[role=option],[role=combobox],[role=textbox],[role=searchbox],[role=slider],[role=spinbutton],[role=treeitem],[contenteditable=""],[contenteditable="true"],[tabindex]:not([tabindex="-1"]),[onclick]';
     const SKIP = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','LINK','TITLE','BR','HTML','BODY','SVG','PATH','G']);
-    const ac = window.__ac || (window.__ac = { gen: 0, nodes: [] });
-    ac.gen += 1;
-    ac.nodes = [];
+    const ac = window.__ac || (window.__ac = { gen: 0, nodes: [], scratch: [] });
+    const commit = commitHandles !== false;
+    let bucket;
+    if (commit) {
+      ac.gen += 1;
+      ac.nodes = [];
+      bucket = ac.nodes;
+    } else {
+      ac.scratch = [];
+      bucket = ac.scratch;
+    }
     const shown = (el) => {
       const s = getComputedStyle(el);
       if (s.visibility === 'hidden' || s.display === 'none') return false;
@@ -83,7 +93,6 @@ enum WebKitScripts {
           else if (Array.from(el.childNodes).some((n) => n.nodeType === 3 && clean(n.textContent))) { take = true; role = 'text'; }
         }
         if (!take && el.parentElement && !included.has(el.parentElement)) {
-          // A div with a click handler has no semantics; the pointer is what says it is a control.
           const cursor = getComputedStyle(el).cursor;
           if (cursor === 'pointer' && getComputedStyle(el.parentElement).cursor !== 'pointer' && (textOf(el) || el.getAttribute('aria-label'))) { take = true; role = 'button'; }
         }
@@ -94,7 +103,7 @@ enum WebKitScripts {
         if (out.length >= max) continue;
         const r = el.getBoundingClientRect();
         const entry = {
-          i: ac.nodes.length,
+          i: bucket.length,
           role: role || roleOf(el),
           label: labelOf(el),
           enabled: !(el.disabled === true || el.getAttribute('aria-disabled') === 'true'),
@@ -104,7 +113,7 @@ enum WebKitScripts {
         if (ident) entry.ident = true;
         if ('value' in el && typeof el.value === 'string' && entry.role !== 'button') entry.value = el.value.slice(0, 200);
         if (el.type === 'checkbox' || el.type === 'radio') entry.checked = !!el.checked;
-        ac.nodes.push(el);
+        bucket.push(el);
         out.push(entry);
       }
     };
@@ -112,13 +121,24 @@ enum WebKitScripts {
     return JSON.stringify({ gen: ac.gen, url: location.href, title: document.title, total: total, elements: out });
     """
 
+    /// Shared node lookup preamble: resolves either `ac.nodes[index]` (verifying `ac.gen === gen`)
+    /// or `ac.scratch[index]` when `useScratch === true`.
+    private static let resolveNodePreamble = """
+    const ac = window.__ac;
+    if (!ac) return JSON.stringify({ stale: true });
+    let el;
+    if (useScratch) {
+      el = ac.scratch ? ac.scratch[index] : null;
+    } else {
+      if (ac.gen !== gen) return JSON.stringify({ stale: true });
+      el = ac.nodes[index];
+    }
+    if (!el || !el.isConnected) return JSON.stringify({ stale: true });
+    """
+
     /// Scrolls the element into view and answers where a real click should land and whether
     /// something else covers that point.
-    static let clickPoint = """
-    const ac = window.__ac;
-    if (!ac || ac.gen !== gen) return JSON.stringify({ stale: true });
-    const el = ac.nodes[index];
-    if (!el || !el.isConnected) return JSON.stringify({ stale: true });
+    static let clickPoint = resolveNodePreamble + """
     el.scrollIntoView({ block: 'center', inline: 'center' });
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return JSON.stringify({ notClickable: 'it has no visible area (display:none, zero size, or fully clipped)' });
@@ -134,22 +154,14 @@ enum WebKitScripts {
     """
 
     /// The plain DOM click used when a real pointer click cannot land (covered element).
-    static let domClick = """
-    const ac = window.__ac;
-    if (!ac || ac.gen !== gen) return JSON.stringify({ stale: true });
-    const el = ac.nodes[index];
-    if (!el || !el.isConnected) return JSON.stringify({ stale: true });
+    static let domClick = resolveNodePreamble + """
     el.click();
     return JSON.stringify({ ok: true });
     """
 
-    /// Focus the element and select its content so the next input replaces it; a `select` is set
-    /// by option text or value instead, because a native menu cannot be opened off screen.
-    static let prepareTyping = """
-    const ac = window.__ac;
-    if (!ac || ac.gen !== gen) return JSON.stringify({ stale: true });
-    const el = ac.nodes[index];
-    if (!el || !el.isConnected) return JSON.stringify({ stale: true });
+    /// Focus the element and either select its content (replace) or move the caret to the end
+    /// (`append: true`). A `select` is set by option text or value because native menus cannot open off screen.
+    static let prepareTyping = resolveNodePreamble + """
     el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     if (el.tagName === 'SELECT') {
       const want = text.trim().toLowerCase();
@@ -165,32 +177,54 @@ enum WebKitScripts {
     if (el.tagName === 'INPUT' && ['checkbox','radio','file','button','submit','reset','image','color','range'].includes((el.type || '').toLowerCase())) {
       return JSON.stringify({ error: 'a ' + el.type + ' input takes no typed text; use click' });
     }
+    if (el.disabled === true || el.readOnly === true || el.getAttribute('aria-disabled') === 'true') {
+      return JSON.stringify({ error: 'element is disabled or read-only' });
+    }
     el.focus({ preventScroll: true });
-    if ('value' in el && typeof el.select === 'function') { try { el.select(); } catch (e) {} }
-    else {
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      const sel = window.getSelection();
-      sel.removeAllRanges();
-      sel.addRange(range);
+    if (append) {
+      if ('value' in el && typeof el.setSelectionRange === 'function') {
+        const len = String(el.value || '').length;
+        try { el.setSelectionRange(len, len); } catch (e) {}
+      } else {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } else {
+      if ('value' in el && typeof el.select === 'function') { try { el.select(); } catch (e) {} }
+      else {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
     }
     return JSON.stringify({ handled: false, focused: document.activeElement === el || el.contains(document.activeElement) });
     """
 
-    static let readElement = """
-    const ac = window.__ac;
-    if (!ac || ac.gen !== gen) return JSON.stringify({ stale: true });
-    const el = ac.nodes[index];
-    if (!el || !el.isConnected) return JSON.stringify({ stale: true });
-    const value = (el.value !== undefined && el.value !== null) ? String(el.value) : (el.innerText || el.textContent || '');
+    static let readElement = resolveNodePreamble + """
+    const value = \(WebJS.readElementValueExpr("el"));
     return JSON.stringify({ text: value });
     """
 
-    static let elementRect = """
-    const ac = window.__ac;
-    if (!ac || ac.gen !== gen) return JSON.stringify({ stale: true });
-    const el = ac.nodes[index];
-    if (!el || !el.isConnected) return JSON.stringify({ stale: true });
+    static let readState = resolveNodePreamble + """
+    const value = \(WebJS.readElementValueExpr("el"));
+    const enabled = !(el.disabled === true || el.getAttribute('aria-disabled') === 'true');
+    const focused = document.activeElement === el || el.contains(document.activeElement);
+    let checked = null;
+    if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) {
+      checked = !!el.checked;
+    } else if (el.hasAttribute('aria-checked')) {
+      checked = el.getAttribute('aria-checked') === 'true';
+    }
+    return JSON.stringify({ value: value, enabled: enabled, focused: focused, checked: checked });
+    """
+
+    static let elementRect = resolveNodePreamble + """
     el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     const r = el.getBoundingClientRect();
     return JSON.stringify({ x: r.left, y: r.top, w: r.width, h: r.height, vw: window.innerWidth, vh: window.innerHeight });
@@ -214,10 +248,20 @@ enum WebKitScripts {
     return JSON.stringify({ x: window.scrollX, y: window.scrollY });
     """
 
-    /// `run_app_code`: global eval in the page's own world, awaiting a returned promise.
-    static let evaluate = """
-    const value = await (0, eval)(code);
-    return JSON.stringify(value === undefined ? null : value);
+    static let scrollElement = resolveNodePreamble + """
+    let target = el;
+    while (target && target !== document.body && target !== document.documentElement) {
+      const s = getComputedStyle(target);
+      const canY = (s.overflowY === 'auto' || s.overflowY === 'scroll') && target.scrollHeight > target.clientHeight;
+      const canX = (s.overflowX === 'auto' || s.overflowX === 'scroll') && target.scrollWidth > target.clientWidth;
+      if (canY || canX) {
+        target.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+        return JSON.stringify({ x: target.scrollLeft, y: target.scrollTop });
+      }
+      target = target.parentElement;
+    }
+    window.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+    return JSON.stringify({ x: window.scrollX, y: window.scrollY });
     """
 
     /// Used only when the occlusion SPI is missing: the page is told it is visible, which keeps

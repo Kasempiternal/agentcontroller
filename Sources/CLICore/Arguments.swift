@@ -94,11 +94,12 @@ public enum Arguments {
     public static func suggestions(for name: String, among names: [String]) -> [String] {
         let lowered = name.lowercased()
         return names.filter { candidate in
-            if candidate.hasPrefix(lowered) || candidate.contains(lowered) || lowered.contains(candidate) {
+            let cand = candidate.lowercased()
+            if cand.hasPrefix(lowered) || cand.contains(lowered) || lowered.contains(cand) {
                 return true
             }
-            guard candidate.count == lowered.count else { return false }
-            return zip(candidate, lowered).filter(!=).count <= 1
+            guard cand.count == lowered.count else { return false }
+            return zip(cand, lowered).filter(!=).count <= 1
         }.prefix(5).map { $0 }
     }
 }

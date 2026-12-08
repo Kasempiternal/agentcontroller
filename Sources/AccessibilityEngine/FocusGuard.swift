@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// User-controlled hard block on every focus-stealing action.
 ///
@@ -12,19 +13,19 @@ import Foundation
 /// launches.
 public enum FocusGuard {
     private static let defaultsKey = "focusGuardEnabled"
-    private static let lock = NSLock()
-    private static var cached: Bool = (UserDefaults.standard.object(forKey: defaultsKey) as? Bool) ?? true
+    private static let state = OSAllocatedUnfairLock<Bool>(
+        initialState: (UserDefaults.standard.object(forKey: defaultsKey) as? Bool) ?? true
+    )
 
     public static var isEnabled: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return cached
+        state.withLock { $0 }
     }
 
     public static func setEnabled(_ enabled: Bool) {
-        lock.lock()
-        cached = enabled
-        lock.unlock()
-        UserDefaults.standard.set(enabled, forKey: defaultsKey)
+        state.withLock { cached in
+            cached = enabled
+            UserDefaults.standard.set(enabled, forKey: defaultsKey)
+        }
     }
 
     /// Error text returned to the agent for a refused call. Written to re-steer

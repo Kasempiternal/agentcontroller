@@ -60,7 +60,10 @@ public struct AppManager {
         }
 
         // A launched app is a driven app even before its first tool call
-        // resolves it — the FocusWatcher must cover it from the first frame.
+        // resolves it: the FocusWatcher must cover it from the first frame.
+        if activates {
+            FocusWatcher.shared.expectActivation(pid: app.processIdentifier)
+        }
         FocusWatcher.shared.noteDriven(pid: app.processIdentifier)
 
         // Wait briefly for app to become responsive

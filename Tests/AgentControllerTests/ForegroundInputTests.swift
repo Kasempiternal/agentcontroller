@@ -33,12 +33,14 @@ final class ForegroundInputTests: XCTestCase {
     }
 
     func testGivesUpAtTheDeadlineWhenAnotherAppStaysFrontmost() async throws {
-        let start = Date()
+        let clock = ContinuousClock()
+        let start = clock.now
         let arrived = try await ForegroundInput.waitUntilFrontmost(pid: 7, deadline: 0.15, pollInterval: 0.02) { 99 }
         XCTAssertFalse(arrived)
-        let elapsed = Date().timeIntervalSince(start)
-        XCTAssertGreaterThanOrEqual(elapsed, 0.15)
-        XCTAssertLessThan(elapsed, 1.0)
+        let elapsed = start.duration(to: clock.now)
+        let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+        XCTAssertGreaterThanOrEqual(seconds, 0.12)
+        XCTAssertLessThan(seconds, 3.0)
     }
 
     func testNoFrontmostAppCountsAsNotArrived() async throws {

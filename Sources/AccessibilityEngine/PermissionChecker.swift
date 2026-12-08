@@ -1,7 +1,6 @@
 import ApplicationServices
 import CoreGraphics
 import Foundation
-import ScreenCaptureKit
 
 public struct PermissionChecker {
     public static var isAccessibilityGranted: Bool {

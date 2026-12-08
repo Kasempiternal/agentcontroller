@@ -89,4 +89,23 @@ final class FocusWatcherTests: XCTestCase {
         XCTAssertEqual(appended["isError"]?.boolValue, true)
         XCTAssertEqual(appended["content"]?.arrayValue?.count, 2)
     }
+
+    func testPruneExitedPIDsRemovesDeadProcesses() {
+        final class AliveSet: @unchecked Sendable {
+            private let lock = NSLock()
+            private var pids: Set<pid_t>
+            init(_ pids: Set<pid_t>) { self.pids = pids }
+            func contains(_ p: pid_t) -> Bool { lock.lock(); defer { lock.unlock() }; return pids.contains(p) }
+            func kill(_ p: pid_t) { lock.lock(); pids.remove(p); lock.unlock() }
+        }
+        let alive = AliveSet([101, 202])
+        let watcher = FocusWatcher(isAlive: { alive.contains($0) })
+        watcher.noteDriven(pid: 101)
+        watcher.noteDriven(pid: 202)
+        XCTAssertEqual(watcher.trackedDrivenPIDs, [101, 202])
+
+        alive.kill(101)
+        watcher.pruneExitedPIDs()
+        XCTAssertEqual(watcher.trackedDrivenPIDs, [202], "exited PIDs must be pruned to prevent PID-reuse false positives")
+    }
 }

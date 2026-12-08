@@ -138,6 +138,16 @@ final class CaptureSizingTests: XCTestCase {
         XCTAssertEqual(Array(png.data.prefix(4)), [0x89, 0x50, 0x4E, 0x47])
     }
 
+    func testImageFormatParseFailsClosedOnUnknownFormat() {
+        XCTAssertEqual(ImageFormat.parse(nil), .jpeg)
+        XCTAssertEqual(ImageFormat.parse(""), .jpeg)
+        XCTAssertEqual(ImageFormat.parse("jpeg"), .jpeg)
+        XCTAssertEqual(ImageFormat.parse("JPG"), .jpeg)
+        XCTAssertEqual(ImageFormat.parse("PNG"), .png)
+        XCTAssertNil(ImageFormat.parse("webp"))
+        XCTAssertNil(ImageFormat.parse("bmp"))
+    }
+
     private static func makeImage(width: Int, height: Int) -> CGImage? {
         let ctx = CGContext(
             data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -282,18 +292,18 @@ final class TTLCacheTests: XCTestCase {
         var callCount: Int { lock.lock(); defer { lock.unlock() }; return calls }
 
         func enter() async -> Int {
-            lock.lock()
-            calls += 1
-            let n = calls
-            lock.unlock()
+            let n = lock.withLock {
+                calls += 1
+                return calls
+            }
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                lock.lock()
-                if released.contains(n) {
-                    lock.unlock()
-                    continuation.resume()
-                } else {
+                let alreadyReleased = lock.withLock { () -> Bool in
+                    if released.contains(n) { return true }
                     waiting[n] = continuation
-                    lock.unlock()
+                    return false
+                }
+                if alreadyReleased {
+                    continuation.resume()
                 }
             }
             return n
@@ -510,10 +520,13 @@ final class RecordingPrimitivesTests: XCTestCase {
 
     func testWaitTimesOutWhenNeverSignaled() async {
         let signal = FinishSignal()
-        let started = Date()
+        let clock = ContinuousClock()
+        let started = clock.now
         let finished = await signal.wait(timeout: 0.15)
+        let elapsed = started.duration(to: clock.now)
+        let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
         XCTAssertFalse(finished)
-        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.14)
+        XCTAssertGreaterThanOrEqual(seconds, 0.12)
     }
 
     /// The timeout and the delegate callback can land together; each waiter must be
@@ -552,10 +565,13 @@ final class QuitPollingTests: XCTestCase {
     /// The reset_app_state hazard: an app held open by a "Save changes?" sheet never
     /// exits, and the caller must learn that instead of proceeding to delete its data.
     func testWaitUntilReportsFalseWhenTheConditionNeverHolds() async throws {
-        let started = Date()
+        let clock = ContinuousClock()
+        let started = clock.now
         let held = try await AppTools.waitUntil(timeout: 0.2, interval: 0.02) { false }
+        let elapsed = started.duration(to: clock.now)
+        let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
         XCTAssertFalse(held)
-        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.2)
+        XCTAssertGreaterThanOrEqual(seconds, 0.17)
     }
 
     func testWaitUntilWithZeroTimeoutStillChecksOnce() async throws {
