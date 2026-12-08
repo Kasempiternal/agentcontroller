@@ -96,9 +96,11 @@ jobs:
 
       - name: Compile iOS ax-scan helper
         run: |
-          HOMEBREW_NO_AUTO_UPDATE=1 brew tap facebook/fb
-          HOMEBREW_NO_AUTO_UPDATE=1 brew trust --formula facebook/fb/idb-companion
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install facebook/fb/idb-companion
+          mkdir -p "$HOME/.agentcontroller/ios/idb-companion"
+          curl -fsSL https://github.com/facebook/idb/releases/download/v1.1.8/idb-companion.universal.tar.gz -o /tmp/idb-companion.tar.gz
+          echo "3b72cc6a9a5b1a22a188205a84090d3a294347a846180efd755cf1a3c848e3e7  /tmp/idb-companion.tar.gz" | shasum -a 256 -c -
+          tar -xzf /tmp/idb-companion.tar.gz --strip-components=1 -C "$HOME/.agentcontroller/ios/idb-companion"
+          rm -f /tmp/idb-companion.tar.gz
           make -C iOS/src/idb/ax-scan
           make -C iOS/src/idb/ax-scan clean
 
