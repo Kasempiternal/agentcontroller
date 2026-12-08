@@ -300,6 +300,8 @@ final class WebKitPage: NSObject {
     private(set) var colorScheme: WebKitBackend.ColorScheme = .light
 
     private var pendingLoad: CheckedContinuation<Void, Never>?
+    private var activeNavigation: WKNavigation?
+    private var requestedURL: URL?
     private var loadToken: UInt64 = 0
     private var loadTimer: Task<Void, Never>?
     private var nextEventNumber = 1
@@ -418,14 +420,15 @@ final class WebKitPage: NSObject {
         crashed = false
         resumePendingLoad()
         loadToken &+= 1
+        requestedURL = url
         if url.isFileURL {
             // Read access ends at the file's own folder: never an ancestor, never the home folder.
             let file = url.standardizedFileURL
             agentStartedURL = WebKitURLPolicy.withoutFragment(file)
-            web.loadFileURL(file, allowingReadAccessTo: file.deletingLastPathComponent())
+            activeNavigation = web.loadFileURL(file, allowingReadAccessTo: file.deletingLastPathComponent())
         } else {
             agentStartedURL = WebKitURLPolicy.withoutFragment(url)
-            web.load(URLRequest(url: url))
+            activeNavigation = web.load(URLRequest(url: url))
         }
         return await waitForLoad(token: loadToken, timeout: timeout)
     }
@@ -437,7 +440,8 @@ final class WebKitPage: NSObject {
         crashed = false
         resumePendingLoad()
         loadToken &+= 1
-        web.reload()
+        requestedURL = web.url
+        activeNavigation = web.reload()
         return await waitForLoad(token: loadToken, timeout: timeout)
     }
 
@@ -462,6 +466,7 @@ final class WebKitPage: NSObject {
         if let expected, expected != loadToken { return }
         loadTimer?.cancel()
         loadTimer = nil
+        activeNavigation = nil
         let continuation = pendingLoad
         pendingLoad = nil
         continuation?.resume()
@@ -751,16 +756,28 @@ extension WebKitPage: WKNavigationDelegate, WKUIDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let activeNavigation, navigation !== activeNavigation { return }
+        if pendingLoad != nil,
+           let requested = requestedURL,
+           !WebKitURLPolicy.isBlank(requested),
+           webView.url == nil || WebKitURLPolicy.isBlank(webView.url!) {
+            loaded = false
+            loadError = "The page could not be loaded (WebKit finished on about:blank)"
+            resumePendingLoad()
+            return
+        }
         loaded = true
         loadError = nil
         resumePendingLoad()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if let activeNavigation, navigation !== activeNavigation { return }
         loadFailed(error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if let activeNavigation, navigation !== activeNavigation { return }
         loadFailed(error)
     }
 
