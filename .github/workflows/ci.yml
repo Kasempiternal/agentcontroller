@@ -23,24 +23,31 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      # The portability promise is the tool names. The three desktop backends
-      # share no code, so this is the only thing keeping their registries —
-      # and every tool count and description quoted in the docs — honest.
+      # The portability promise is the canonical JSON contract. The three
+      # desktop backends share no code, so this gate keeps their registries,
+      # generated docs, and prose tool counts honest.
       - name: Verify cross-platform tool contract
         run: bash Scripts/check-tool-contract.sh
 
+      - name: Verify Day-1 architecture guardrails
+        run: bash Scripts/arch-guardrails.sh
+
+      - name: Focus guard self-tests
+        run: python3 -I Integrations/claude/hooks/focus-guard.py --self-test
+
       - name: Shell syntax
         run: |
-          for f in build.sh Scripts/*.sh Linux/smoke.sh; do bash -n "$f"; done
+          for f in build.sh Scripts/*.sh Integrations/claude/install.sh Integrations/antigravity/install.sh Linux/smoke.sh; do
+            bash -n "$f"
+          done
 
       # Severity is capped at `warning` so a runner-image shellcheck bump can't
-      # turn CI red on a new stylistic rule. Both scripts are clean at the
-      # stricter `--severity=style` as of shellcheck 0.11.0.
+      # turn CI red on a new stylistic rule.
       - name: Shellcheck
-        run: shellcheck --severity=warning build.sh Scripts/*.sh
+        run: shellcheck --severity=warning build.sh Scripts/*.sh Integrations/claude/install.sh Integrations/antigravity/install.sh Linux/smoke.sh
 
-  # The iOS backend is TypeScript: it typechecks and builds anywhere, even
-  # though the runtime needs a Mac with Xcode tooling. Ubuntu keeps it cheap.
+  # The iOS backend is TypeScript: it typechecks, unit-tests, and builds
+  # anywhere, even though device control needs a Mac with Xcode tooling.
   ios-typecheck:
     runs-on: ubuntu-latest
     defaults:
@@ -63,6 +70,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Unit tests
+        run: npm test
+
       - name: Build
         run: npm run build
 
@@ -83,6 +93,13 @@ jobs:
 
       - name: Test
         run: swift test
+
+      - name: Compile iOS ax-scan helper
+        run: |
+          HOMEBREW_NO_AUTO_UPDATE=1 brew tap facebook/fb
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install idb-companion
+          make -C iOS/src/idb/ax-scan
+          make -C iOS/src/idb/ax-scan clean
 
   windows-build-and-test:
     runs-on: windows-latest

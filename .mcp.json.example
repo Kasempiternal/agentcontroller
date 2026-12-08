@@ -1,8 +1,9 @@
 {
-  "_comment": "Copy to .mcp.json. .mcp.json is gitignored because some clients want a machine-specific absolute path. After `pip install -e Linux/`, python3 -m is enough.",
+  "_comment": "Copy to .mcp.json. .mcp.json is gitignored because some clients require a machine-specific absolute path. After `pip install -e Linux/`, python3 -m is enough.",
   "mcpServers": {
     "agentcontroller": {
-      "command": "/Users/<you>/.agentcontroller/agentcontroller-mcp-bridge.sh"
+      "command": "/Users/<you>/.agentcontroller/bin/agentcontroller",
+      "args": ["mcp"]
     },
     "agentcontroller-linux": {
       "command": "python3",

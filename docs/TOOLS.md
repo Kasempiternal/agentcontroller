@@ -1,899 +1,1229 @@
 # Tool Reference
 
-AgentController exposes **52 MCP tools**. Every description below is the exact string the server returns from `tools/list`, so it matches what an agent sees. `Scripts/check-tool-contract.sh` enforces that in CI: the tool set, the counts quoted in prose, and these descriptions must all stay in step with the three desktop backends.
+Generated from `contracts/desktop-tools.json` (v4.0.0). Do not edit by hand; run `python3 Scripts/generate-tools-doc.py`.
+
+Desktop contract: **52 tools** (24 read-only, 3 destructive). macOS implements all 52 natively; Windows and Linux implement 47 natively and return explicit unsupported errors for `close_tab`, `list_tabs`, `reset_app_state`, `start_recording`, `stop_recording`.
+
+## Cross-platform v4 conventions
+
+- **Target identification:** Every app-targeting tool accepts `app` (bundle ID, app name, decimal PID string, URL, or simulator UDID) or numeric `pid`. When `elementId` is supplied, the target app is resolved automatically from the handle registry.
+- **Timeouts:** All timeout parameters (`timeout`, `pollInterval`) are in **seconds** across macOS, Windows, and Linux.
+- **WebKit target (`browser:"webkit"`):** Off-screen WebKit view inside AgentController on macOS (no window, no Space, no focus). Supports `profile`, `page`, `width`, `height`, `deviceScaleFactor`, `colorScheme`, `allowFile`, `settleMs`, and `reload`.
+- **Screenshots:** Default `format:"jpeg"`, `maxLongestSide:1280`, `quality:0.75`. Pass `outputPath` to write directly to disk without inline base64, and `fullPage:true` on `screenshot_window` for full scrollable WebKit/CDP documents.
 
 ## Index
 
-- [App control](#app-control): [`list_apps`](#list_apps), [`launch_app`](#launch_app), [`quit_app`](#quit_app), [`activate_app`](#activate_app), [`hide_app`](#hide_app), [`unhide_app`](#unhide_app), [`get_frontmost_app`](#get_frontmost_app), [`open_url`](#open_url), [`reset_app_state`](#reset_app_state)
-- [Snapshot & handles](#snapshot--handles): [`snapshot`](#snapshot), [`describe_screen`](#describe_screen)
-- [Inspection](#inspection): [`get_element_tree`](#get_element_tree), [`find_elements`](#find_elements), [`get_element_attributes`](#get_element_attributes), [`get_focused_element`](#get_focused_element), [`wait_for_element`](#wait_for_element)
-- [Assertions](#assertions): [`assert_visible`](#assert_visible), [`assert_not_visible`](#assert_not_visible), [`assert_value`](#assert_value)
-- [Text extraction](#text-extraction): [`read_text`](#read_text), [`read_all_text`](#read_all_text)
-- [Input](#input): [`click`](#click), [`double_click`](#double_click), [`right_click`](#right_click), [`type_text`](#type_text), [`perform_action`](#perform_action), [`send_shortcut`](#send_shortcut), [`scroll`](#scroll), [`scroll_until_visible`](#scroll_until_visible), [`swipe`](#swipe), [`drag_drop`](#drag_drop)
-- [Windows](#windows): [`list_windows`](#list_windows), [`get_window_bounds`](#get_window_bounds), [`set_window_bounds`](#set_window_bounds), [`minimize_window`](#minimize_window), [`restore_window`](#restore_window)
-- [Screenshots & video](#screenshots--video): [`screenshot_window`](#screenshot_window), [`screenshot_element`](#screenshot_element), [`screenshot_screen`](#screenshot_screen), [`start_recording`](#start_recording), [`stop_recording`](#stop_recording)
-- [Menus](#menus): [`navigate_menu`](#navigate_menu), [`get_menu_structure`](#get_menu_structure)
-- [Clipboard](#clipboard): [`get_clipboard`](#get_clipboard), [`set_clipboard`](#set_clipboard)
-- [Flows](#flows): [`run_steps`](#run_steps), [`save_flow`](#save_flow), [`list_flows`](#list_flows), [`run_saved_flow`](#run_saved_flow)
-- [System](#system): [`check_permissions`](#check_permissions)
-- [Routing](#routing): [`inspect_capabilities`](#inspect_capabilities), [`run_app_code`](#run_app_code)
+| Category | Tools |
+|---|---|
+| App control | [`activate_app`](#activate_app) · [`get_frontmost_app`](#get_frontmost_app) · [`hide_app`](#hide_app) · [`launch_app`](#launch_app) · [`list_apps`](#list_apps) · [`open_url`](#open_url) · [`quit_app`](#quit_app) · [`reset_app_state`](#reset_app_state) · [`unhide_app`](#unhide_app) |
+| Browser tabs | [`close_tab`](#close_tab) · [`list_tabs`](#list_tabs) |
+| Snapshot | [`snapshot`](#snapshot) |
+| Inspection | [`find_elements`](#find_elements) · [`get_element_attributes`](#get_element_attributes) · [`get_element_tree`](#get_element_tree) · [`get_focused_element`](#get_focused_element) · [`wait_for_element`](#wait_for_element) |
+| Assertions | [`assert_not_visible`](#assert_not_visible) · [`assert_value`](#assert_value) · [`assert_visible`](#assert_visible) |
+| Input | [`click`](#click) · [`double_click`](#double_click) · [`perform_action`](#perform_action) · [`right_click`](#right_click) · [`scroll`](#scroll) · [`scroll_until_visible`](#scroll_until_visible) · [`send_shortcut`](#send_shortcut) · [`swipe`](#swipe) · [`type_text`](#type_text) |
+| Windows | [`get_window_bounds`](#get_window_bounds) · [`list_windows`](#list_windows) · [`minimize_window`](#minimize_window) · [`restore_window`](#restore_window) · [`set_window_bounds`](#set_window_bounds) |
+| Screenshots & video | [`screenshot_element`](#screenshot_element) · [`screenshot_screen`](#screenshot_screen) · [`screenshot_window`](#screenshot_window) · [`start_recording`](#start_recording) · [`stop_recording`](#stop_recording) |
+| Menus | [`get_menu_structure`](#get_menu_structure) · [`navigate_menu`](#navigate_menu) |
+| Clipboard | [`get_clipboard`](#get_clipboard) · [`set_clipboard`](#set_clipboard) |
+| Flows | [`list_flows`](#list_flows) · [`run_saved_flow`](#run_saved_flow) · [`run_steps`](#run_steps) · [`save_flow`](#save_flow) |
+| System | [`check_permissions`](#check_permissions) |
+| Routing | [`inspect_capabilities`](#inspect_capabilities) · [`run_app_code`](#run_app_code) |
+| Text extraction | [`read_all_text`](#read_all_text) · [`read_text`](#read_text) |
 
 ## App control
 
-### `list_apps`
-
-List running macOS applications with their name, bundle ID, and PID
-
-_No parameters._
-
-### `launch_app`
-
-Launch a macOS application by bundle identifier (e.g. 'com.apple.TextEdit'). BACKGROUND-SAFE BY DEFAULT: the app starts WITHOUT being activated — its window appears but the user's current app keeps keyboard focus (open -g semantics). Set foreground:true only when the app genuinely must start frontmost.
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `bundleId` | string | yes | Bundle identifier (e.g. 'com.apple.TextEdit') |
-| `foreground` | boolean | no | Default false (launch without stealing focus). When true, activates the app on launch. |
-
-### `quit_app`
-
-Quit a running macOS application
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-
 ### `activate_app`
 
-Bring a running macOS application to the foreground. ⚠️ This is the ONE tool that STEALS THE USER'S FOCUS, and it is almost never needed: screenshot_window captures background and even hidden windows, and every interaction tool (click/type_text/send_shortcut/scroll/navigate_menu) works without activation. Legitimate uses are clipboard/paste flows and apps that ignore PID-targeted input. While Focus Guard is enabled (the default; menu-bar toggle) this call is refused with an error.
+Bring a running application to the foreground. Refused while Focus Guard is enabled.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`
 
-### `hide_app`
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `pid` | integer | no | - | Numeric process ID alias for app |
 
-Hide all windows of a running app (Cmd+H equivalent) so it is completely invisible to the user while the QA run continues. VERIFIED to keep working while hidden: focused-window interactions (click/type_text by selector, snapshot, get_focused_element) AND screenshot_window — ScreenCaptureKit renders hidden windows fresh, so captures show current content, not a stale frame. CAVEATS: (1) the AX windows LIST is empty while hidden, so list_windows and scope:'app' searches see no windows — stick to the default scope:'window'; (2) clipboard/responder-chain commands (Copy/Paste menu items or Cmd+C/V) no-op without an active app.
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-
-### `unhide_app`
-
-Unhide a hidden app's windows WITHOUT activating it — the user's frontmost app keeps keyboard focus. NOTE: until the app is activated once, its AX windows LIST may stay empty (focused-window tools and screenshots work regardless); use activate_app only if you explicitly need list_windows/scope:'app' enumeration back.
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
+**Returns:** `{activated, pid}.`
 
 ### `get_frontmost_app`
 
-Get information about the currently frontmost (active) macOS application
+Return the currently frontmost (active) application's name, bundle ID, and PID.
 
-_No parameters._
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax` | **Annotations:** read-only
+
+*No parameters.*
+
+**Returns:** `{name, bundleId, pid}.`
+
+### `hide_app`
+
+Hide all windows of a running application so background QA runs invisibly.
+
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+
+**Returns:** `{hidden, pid}.`
+
+### `launch_app`
+
+Launch an application by bundleId or executable path. Background-safe by default; set foreground:true to activate on launch.
+
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `arguments` | array<string> | no | - | Optional command-line arguments |
+| `bundleId` | string | no | - | Application bundle identifier (e.g. 'com.apple.TextEdit') or desktop ID |
+| `foreground` | boolean | no | `false` | When true, allow activating the app and using global HID input (refused while Focus Guard is on) |
+| `path` | string | no | - | Direct executable or .app path when bundleId is not used |
+| `paths` | array<string> | no | - | Optional file or document paths to open with the launched app |
+
+**Returns:** `{launched, pid, bundleId?, name?, activated}.`
+
+### `list_apps`
+
+List running applications with their name, bundle ID or executable, and PID.
+
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax` | **Annotations:** read-only
+
+*No parameters.*
+
+**Returns:** `Array of {name, bundleId, pid, isActive, isHidden}.`
 
 ### `open_url`
 
-Open a URL in a REAL browser the user can see (web link, deep link, or custom scheme like 'myapp://path'). Web links go to the browser named in `browser` (or `app`), otherwise the user's DEFAULT browser — never silently a different one. If the user names a browser ("in Safari", "use Firefox"), pass it. headless:true instead opens the page in a private headless Chromium for scripted testing. BACKGROUND-SAFE BY DEFAULT: a Chrome that publishes a debug port gets the page as a hidden background tab (the user's window, tab and focus do not change); Safari receives it without being activated, as a new tab of its front window, unless that window is full screen or on another Space (it can be neither captured nor resized there): then a fresh normal window is tried in the background, reused by later calls, and the result names its `window` id (if it cannot land on the Space the user is looking at, the result says so and the page goes in as a tab); any other browser receives it without being activated, as a new tab of its front window. Then `snapshot` with app=<that browser> reads the page. With browser:"webkit" the page renders in this app's own off-screen WebKit view: no window on any Space, no focus, no logins from the user's browsers, its own cookie profile. For Safari-like pixels of a local page (light/dark, any width, any pixel ratio) use it; use real Safari only for pages that need the user's logins. Only http(s) and about:blank load (file: and data: need allowFile:true); a page's own links, popups and redirects stay on http(s) and nothing downloads.
+Open a URL in the named browser, the user's default browser, headless Chromium, or the off-screen WebKit view (browser:'webkit'). Background-safe by default.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `url` | string | yes | URL to open (e.g. 'https://example.com' or 'myapp://route') |
-| `foreground` | boolean | no | Default false (handler app stays in the background). When true, activates the handler app. |
-| `browser` | string | no | Browser to open web links in: 'webkit' (WebKit rendered off screen inside this app), 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', a bundle id, or 'default' (the user's default browser, which is what you get when omitted). |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
-| `settleMs` | number | no | WebKit only: extra milliseconds to wait after the load event for the page's own fetches (default 300). |
-| `reload` | boolean | no | WebKit only: reload even when the page is already showing. |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `cdp`, `webkit`, `safari`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `foreground` | boolean | no | `false` | When true, allow activating the app and using global HID input (refused while Focus Guard is on) |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `url` | string | yes | - | Web page URL (routes to browser/CDP/WebKit) |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
+
+**Returns:** `{success, url, backend, browser?, window?, viewport?, title?, status?}.`
+
+### `quit_app`
+
+Quit a running application cleanly, or forcefully when force:true.
+
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax` | **Annotations:** destructive
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `force` | boolean | no | `false` | Force-terminate if graceful quit is refused |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+
+**Returns:** `{quit, pid, forced?}.`
 
 ### `reset_app_state`
 
-Quit an app to reset its in-memory state, waiting up to 5s for it to actually exit (an error if a 'Save changes?' sheet or similar kept it alive). When wipeData:true AND the app is sandboxed (a Container exists for its bundle ID), ALSO delete ~/Library/Containers/<bundleId>/Data — this is DESTRUCTIVE, only happens behind the explicit wipeData:true flag, and is refused while the app (or another instance of it) is still running. Without the flag, only quits.
+Quit an app and wait for exit; when wipeData:true on a sandboxed macOS app, delete its Data container.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `wipeData` | boolean | no | DESTRUCTIVE: when true, delete the app's sandbox Data container after quitting. Default false (quit only). |
+**Platforms:** macOS, Windows (unsupported stub), Linux (unsupported stub) | **Backends:** `ax` | **Annotations:** destructive
 
-## Snapshot & handles
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `wipeData` | boolean | no | `false` | Destructive: delete the app's sandbox Data container after quitting |
+
+**Returns:** `{quit, wiped, containerPath?}.`
+
+### `unhide_app`
+
+Unhide a hidden application's windows without activating it or stealing focus.
+
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+
+**Returns:** `{hidden, pid}.`
+
+## Browser tabs
+
+### `close_tab`
+
+Close an open browser tab by tabIndex/windowIndex, urlContains, or WebKit profile/page without stealing focus.
+
+**Platforms:** macOS, Windows (unsupported stub), Linux (unsupported stub) | **Backends:** `safari`, `cdp`, `webkit`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser to act on: 'safari', 'chrome', 'webkit', or 'default' |
+| `page` | string | no | `main` | WebKit only: page name to close |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `profile` | string | no | `default` | WebKit only: profile name of page to close |
+| `tabIndex` | integer | no | - | 0-based tab index within the window |
+| `urlContains` | string | no | - | Close the matching tab whose URL contains this substring |
+| `windowIndex` | integer | no | - | 0-based window index (optional) |
+
+**Returns:** `{closed, count, backend, browser?, url?}.`
+
+### `list_tabs`
+
+List open browser tabs (Safari, attached Chrome CDP, or off-screen WebKit pages) without activating the browser.
+
+**Platforms:** macOS, Windows (unsupported stub), Linux (unsupported stub) | **Backends:** `safari`, `cdp`, `webkit` | **Annotations:** read-only
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser to inspect: 'safari', 'chrome', 'webkit', or 'default' |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+
+**Returns:** `{backend, browser?, count, tabs: [{windowIndex?, tabIndex?, title, url, active, isAgentWindow?, profile?, page?}]}.`
+
+## Snapshot
 
 ### `snapshot`
 
-Snapshot a target into a COMPACT list of elements with stable ids (also available as 'describe_screen'). The server picks the backend from the identity: CDP a11y for a URL or attached Chrome page, bpy scene objects when a Blender socket handshakes, idb/WDA for an iOS simulator UDID, otherwise native AX. Returns [{id, role, label, enabled, frame}] plus backend. mode 'interactive' (default) keeps only controls; 'all' keeps every element. The ids feed interaction tools via elementId. Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
+Capture a compact list of UI elements with stable elementId handles (e1, e2, ...). Auto-routes across WebKit, CDP, Blender, iOS Simulator, and native accessibility.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, PID, URL, or iOS simulator UDID |
-| `maxDepth` | integer | no | Maximum tree depth to walk (default 12) |
-| `mode` | string | no | 'interactive' (default, controls only) or 'all' (every element) |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `cdp`, `webkit`, `blender`, `ios-sim` | **Annotations:** read-only
 
-### `describe_screen`
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `maxDepth` | integer | no | `12` | Maximum tree depth to walk |
+| `maxElements` | integer | no | `300` | Maximum elements to return |
+| `mode` | string (`interactive` \| `all`) | no | `interactive` | 'interactive' (controls only) or 'all' (every element) |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
+| `windowIndex` | integer | no | - | Optional 0-based window index for native targets |
 
-Alias of 'snapshot': compact, stable-id description. Same auto-routing as snapshot (CDP / bpy / idb / AX) returning [{id, role, label, enabled, frame}]. mode 'interactive' (default) or 'all'. Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, PID, URL, or iOS simulator UDID |
-| `maxDepth` | integer | no | Maximum tree depth to walk (default 12) |
-| `mode` | string | no | 'interactive' (default, controls only) or 'all' (every element) |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
-
-Both report the `root` they walked: `focusedWindow`, `firstWindow`, or `application`.
-`application` is the degraded case — the app exposed no window at all, so the walk could
-only reach the menu bar and the elements you get back are menu items, not screen content.
-That looks like a healthy result (Preview returned 362 elements this way, every one an
-`AXMenuItem`), so it now comes with an explicit `warning`. See
-[`list_windows`](#list_windows) for why an app can have no accessibility-visible window.
+**Returns:** `{backend, mode, count, root?, url?, title?, elements: [{id, role, label, enabled, frame?}], truncated?}.`
 
 ## Inspection
 
-### `get_element_tree`
-
-Get the accessibility UI element tree for an application. Returns a hierarchical JSON tree of UI elements with roles, titles, and properties.
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `detail` | string | no | 'lean' (default) returns role/title/identifier/value/enabled/focused/children. 'full' also includes description/roleDescription/position/size/actions. |
-| `maxDepth` | integer | no | Maximum tree depth (default 5) |
-
 ### `find_elements`
 
-Search for UI elements by role, title, identifier, description, or visible label text. Returns matches with their paths for use with interaction tools. Use labelContains when you can see the text on screen but don't know which AX attribute carries it (SwiftUI varies). Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
+Find UI elements matching selector criteria and return compact matches with elementId handles.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `description` | string | no | Exact AXDescription match (SwiftUI Button labels often land here) |
-| `descriptionContains` | string | no | Partial AXDescription match (case-insensitive) |
-| `identifier` | string | no | Accessibility identifier (.accessibilityIdentifier in SwiftUI) |
-| `labelContains` | string | no | Substring match across title/description/help/value — use when you see the text but don't know where SwiftUI put it |
-| `maxResults` | integer | no | Maximum results to return (default 20) |
-| `role` | string | no | AX role (e.g. 'AXButton', 'AXTextField', 'AXStaticText') |
-| `scope` | string (`window` \| `app`) | no | Search scope: 'window' (focused window only — faster) or 'app' (all windows + menu bar). Default 'app'. |
-| `title` | string | no | Exact AXTitle match |
-| `titleContains` | string | no | Partial AXTitle match (case-insensitive) |
-| `value` | string | no | Element AXValue |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `cdp`, `webkit` | **Annotations:** read-only
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `description` | string | no | - | Exact description/aria-label match |
+| `descriptionContains` | string | no | - | Case-insensitive substring match on description |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `identifier` | string | no | - | Accessibility identifier or DOM id/data-testid |
+| `includeMenus` | boolean | no | `false` | Include menu bar items in app-scoped AX searches |
+| `index` | integer | no | - | 0-based index when multiple elements match (default 0) |
+| `labelContains` | string | no | - | Case-insensitive substring match across title, description, help, and value |
+| `maxResults` | integer | no | `20` | Maximum matches to return |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `role` | string | no | - | Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField') |
+| `scope` | string (`window` \| `app`) | no | `app` | Search scope: 'window' (focused window) or 'app' (all windows). Default 'app' |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `title` | string | no | - | Exact title match |
+| `titleContains` | string | no | - | Case-insensitive substring match on title |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `value` | string | no | - | Element value match |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
+
+**Returns:** `{backend, count, elements: [{id?, role, label, enabled, frame?}]}.`
 
 ### `get_element_attributes`
 
-Get all accessibility attributes of a specific UI element found by role and title/identifier
+Return all accessibility attributes of a UI element matched by elementId or selector.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `identifier` | string | no | Accessibility identifier |
-| `role` | string | no | AX role of the element |
-| `title` | string | no | Title of the element |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax` | **Annotations:** read-only
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `description` | string | no | - | Exact description/aria-label match |
+| `descriptionContains` | string | no | - | Case-insensitive substring match on description |
+| `elementId` | string | no | - | Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted |
+| `identifier` | string | no | - | Accessibility identifier or DOM id/data-testid |
+| `includeMenus` | boolean | no | `false` | Include menu bar items in app-scoped AX searches |
+| `index` | integer | no | - | 0-based index when multiple elements match (default 0) |
+| `labelContains` | string | no | - | Case-insensitive substring match across title, description, help, and value |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `role` | string | no | - | Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField') |
+| `scope` | string (`window` \| `app`) | no | `app` | Search scope: 'window' (focused window) or 'app' (all windows). Default 'app' |
+| `title` | string | no | - | Exact title match |
+| `titleContains` | string | no | - | Case-insensitive substring match on title |
+| `value` | string | no | - | Element value match |
+
+**Returns:** `Object mapping attribute names to values for the matched element.`
+
+### `get_element_tree`
+
+Return a hierarchical accessibility tree for a native application.
+
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax` | **Annotations:** read-only
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `detail` | string (`lean` \| `full`) | no | `lean` | 'lean' (core attributes) or 'full' (adds description, frame, actions) |
+| `maxDepth` | integer | no | `5` | Maximum tree depth |
+| `maxElements` | integer | no | `1000` | Maximum nodes to visit |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `windowIndex` | integer | no | - | Optional 0-based window index |
+
+**Returns:** `Hierarchical tree object with role, title, identifier, value, enabled, focused, children.`
 
 ### `get_focused_element`
 
-Report the element that holds the app's INTERNAL keyboard focus (kAXFocusedUIElement) — role, label, value, frame, and enclosing window. Works while the app is in the background (every app keeps its own focus chain even when not frontmost). Use before/after type_text to verify where keystrokes will land.
+Return the element currently holding the target application's internal keyboard focus.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax` | **Annotations:** read-only
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+
+**Returns:** `{role, label?, value?, frame?, window?}.`
 
 ### `wait_for_element`
 
-Wait for a UI element to appear matching the given criteria (all the standard selectors: role/title/titleContains/identifier/value/description/descriptionContains/labelContains/index). Polls until found or timeout. Searches the whole app by default; pass scope:'window' for just the focused window. Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
+Poll until a UI element matching the selector appears or timeout expires. Returns {found, elapsed, id?, role?, label?}.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `description` | string | no | Exact AXDescription match (SwiftUI Button labels often land here) |
-| `descriptionContains` | string | no | Partial AXDescription match (case-insensitive) |
-| `identifier` | string | no | Accessibility identifier (.accessibilityIdentifier in SwiftUI) |
-| `index` | integer | no | 0-based index to pick the Nth of several identical matches (default first) |
-| `labelContains` | string | no | Substring across title/description/help/value — use when you see the text but don't know which AX attribute carries it |
-| `pollInterval` | number | no | Poll interval in seconds (default 0.5) |
-| `role` | string | no | AX role (e.g. 'AXButton', 'AXTextField', 'AXStaticText') |
-| `scope` | string (`window` \| `app`) | no | Search scope: 'window' (focused window only — faster) or 'app' (all windows + menu bar). Default 'app'. |
-| `timeout` | number | no | Timeout in seconds (default 10) |
-| `title` | string | no | Exact AXTitle match |
-| `titleContains` | string | no | Partial AXTitle match (case-insensitive) |
-| `value` | string | no | Element AXValue |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `cdp`, `webkit` | **Annotations:** read-only
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `description` | string | no | - | Exact description/aria-label match |
+| `descriptionContains` | string | no | - | Case-insensitive substring match on description |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `identifier` | string | no | - | Accessibility identifier or DOM id/data-testid |
+| `includeMenus` | boolean | no | `false` | Include menu bar items in app-scoped AX searches |
+| `index` | integer | no | - | 0-based index when multiple elements match (default 0) |
+| `labelContains` | string | no | - | Case-insensitive substring match across title, description, help, and value |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `pollInterval` | number | no | `0.5` | Poll interval in seconds |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `role` | string | no | - | Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField') |
+| `scope` | string (`window` \| `app`) | no | `app` | Search scope: 'window' (focused window) or 'app' (all windows). Default 'app' |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `timeout` | number | no | `10` | Timeout in seconds |
+| `title` | string | no | - | Exact title match |
+| `titleContains` | string | no | - | Case-insensitive substring match on title |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `value` | string | no | - | Element value match |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
+
+**Returns:** `{found, elapsed, backend?, id?, role?, label?, message?}.`
 
 ## Assertions
 
-### `assert_visible`
-
-Assert that an element matching the selector is present. Polls until it appears or the timeout elapses. PASS → {passed:true}; FAIL → isError result naming the selector. Use for QA checkpoints (e.g. confirm a dialog/label showed up). Searches the whole app by default; pass scope:'window' to check only the focused window (faster). Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `description` | string | no | Exact AXDescription match (SwiftUI Button labels often land here) |
-| `descriptionContains` | string | no | Partial AXDescription match (case-insensitive) |
-| `identifier` | string | no | Accessibility identifier (.accessibilityIdentifier in SwiftUI) |
-| `index` | integer | no | 0-based index to pick the Nth of several identical matches (default first) |
-| `labelContains` | string | no | Substring across title/description/help/value — use when you see the text but don't know which AX attribute carries it |
-| `role` | string | no | AX role (e.g. 'AXButton', 'AXTextField', 'AXStaticText') |
-| `scope` | string (`window` \| `app`) | no | Search scope: 'window' (focused window only — faster) or 'app' (all windows + menu bar). Default 'app'. |
-| `timeout` | number | no | Seconds to poll before failing (default 7) |
-| `title` | string | no | Exact AXTitle match |
-| `titleContains` | string | no | Partial AXTitle match (case-insensitive) |
-| `value` | string | no | Element AXValue |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
-
 ### `assert_not_visible`
 
-Assert that NO element matches the selector. Polls for the whole window: passes as soon as the element is absent; fails only if it stays present the entire time. Use to confirm something dismissed (spinner gone, dialog closed). Searches the whole app by default; pass scope:'window' to check only the focused window. Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
+Poll until no element matches the selector (non-mutating on WebKit so live elementIds stay valid); returns {passed:true} or isError.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `description` | string | no | Exact AXDescription match (SwiftUI Button labels often land here) |
-| `descriptionContains` | string | no | Partial AXDescription match (case-insensitive) |
-| `identifier` | string | no | Accessibility identifier (.accessibilityIdentifier in SwiftUI) |
-| `index` | integer | no | 0-based index to pick the Nth of several identical matches (default first) |
-| `labelContains` | string | no | Substring across title/description/help/value — use when you see the text but don't know which AX attribute carries it |
-| `role` | string | no | AX role (e.g. 'AXButton', 'AXTextField', 'AXStaticText') |
-| `scope` | string (`window` \| `app`) | no | Search scope: 'window' (focused window only — faster) or 'app' (all windows + menu bar). Default 'app'. |
-| `timeout` | number | no | Seconds to poll waiting for absence before failing (default 7) |
-| `title` | string | no | Exact AXTitle match |
-| `titleContains` | string | no | Partial AXTitle match (case-insensitive) |
-| `value` | string | no | Element AXValue |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `cdp`, `webkit` | **Annotations:** read-only
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `description` | string | no | - | Exact description/aria-label match |
+| `descriptionContains` | string | no | - | Case-insensitive substring match on description |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `identifier` | string | no | - | Accessibility identifier or DOM id/data-testid |
+| `includeMenus` | boolean | no | `false` | Include menu bar items in app-scoped AX searches |
+| `index` | integer | no | - | 0-based index when multiple elements match (default 0) |
+| `labelContains` | string | no | - | Case-insensitive substring match across title, description, help, and value |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `pollInterval` | number | no | `0.5` | Poll interval in seconds |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `role` | string | no | - | Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField') |
+| `scope` | string (`window` \| `app`) | no | `app` | Search scope: 'window' (focused window) or 'app' (all windows). Default 'app' |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `timeout` | number | no | `7` | Seconds to wait for absence before failing |
+| `title` | string | no | - | Exact title match |
+| `titleContains` | string | no | - | Case-insensitive substring match on title |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `value` | string | no | - | Element value match |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
+
+**Returns:** `{passed: true, elapsed, backend?} or isError.`
 
 ### `assert_value`
 
-Find an element by selector and assert its value/state. Provide one or more of: equals, contains (vs the element's value/title), enabled, focused, checked (toggle/checkbox/radio state). Polls until all provided checks pass or timeout. PASS → {passed:true}; FAIL → isError with expected vs actual.
+Assert an element's value or state (equals, contains, enabled, focused, checked) within timeout seconds; returns {passed:true} or isError with expected vs actual.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `checked` | boolean | no | Expected checkbox/radio/toggle state (AX value 1/true) |
-| `contains` | string | no | Substring the value/title must contain (case-insensitive) |
-| `description` | string | no | Exact AXDescription match (SwiftUI Button labels often land here) |
-| `descriptionContains` | string | no | Partial AXDescription match (case-insensitive) |
-| `enabled` | boolean | no | Expected enabled state |
-| `equals` | string | no | Exact expected value (matched against valueJSON / stringValue / title) |
-| `focused` | boolean | no | Expected focused state |
-| `identifier` | string | no | Accessibility identifier (.accessibilityIdentifier in SwiftUI) |
-| `index` | integer | no | 0-based index to pick the Nth of several identical matches (default first) |
-| `labelContains` | string | no | Substring across title/description/help/value — use when you see the text but don't know which AX attribute carries it |
-| `role` | string | no | AX role (e.g. 'AXButton', 'AXTextField', 'AXStaticText') |
-| `scope` | string (`window` \| `app`) | no | Search scope: 'window' (focused window only — faster) or 'app' (all windows + menu bar). Default 'app'. |
-| `timeout` | number | no | Seconds to poll before failing (default 7) |
-| `title` | string | no | Exact AXTitle match |
-| `titleContains` | string | no | Partial AXTitle match (case-insensitive) |
-| `value` | string | no | Element AXValue |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `cdp`, `webkit` | **Annotations:** read-only
 
-## Text extraction
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `checked` | boolean | no | - | Expected checked/toggled state |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `contains` | string | no | - | Case-insensitive substring expected in value or text |
+| `description` | string | no | - | Exact description/aria-label match |
+| `descriptionContains` | string | no | - | Case-insensitive substring match on description |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `elementId` | string | no | - | Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted |
+| `enabled` | boolean | no | - | Expected enabled state |
+| `equals` | string | no | - | Exact expected value or text |
+| `focused` | boolean | no | - | Expected focused state |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `identifier` | string | no | - | Accessibility identifier or DOM id/data-testid |
+| `includeMenus` | boolean | no | `false` | Include menu bar items in app-scoped AX searches |
+| `index` | integer | no | - | 0-based index when multiple elements match (default 0) |
+| `labelContains` | string | no | - | Case-insensitive substring match across title, description, help, and value |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `pollInterval` | number | no | `0.5` | Poll interval in seconds |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `role` | string | no | - | Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField') |
+| `scope` | string (`window` \| `app`) | no | `app` | Search scope: 'window' (focused window) or 'app' (all windows). Default 'app' |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `timeout` | number | no | `7` | Seconds to poll before failing |
+| `title` | string | no | - | Exact title match |
+| `titleContains` | string | no | - | Case-insensitive substring match on title |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `value` | string | no | - | Element value match |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
 
-### `read_text`
+**Returns:** `{passed: true, elapsed, actual?, backend?} or isError.`
 
-Read the text of a single element matched by selector — returns its value/title/label as {text:...}. Errors if no element matches. Use to grab a label, field contents, or status line without a screenshot. Searches the whole app by default; pass scope:'window' for just the focused window. Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
+### `assert_visible`
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `description` | string | no | Exact AXDescription match (SwiftUI Button labels often land here) |
-| `descriptionContains` | string | no | Partial AXDescription match (case-insensitive) |
-| `identifier` | string | no | Accessibility identifier (.accessibilityIdentifier in SwiftUI) |
-| `index` | integer | no | 0-based index to pick the Nth of several identical matches (default first) |
-| `labelContains` | string | no | Substring across title/description/help/value — use when you see the text but don't know which AX attribute carries it |
-| `role` | string | no | AX role (e.g. 'AXButton', 'AXTextField', 'AXStaticText') |
-| `scope` | string (`window` \| `app`) | no | Search scope: 'window' (focused window only — faster) or 'app' (all windows + menu bar). Default 'app'. |
-| `title` | string | no | Exact AXTitle match |
-| `titleContains` | string | no | Partial AXTitle match (case-insensitive) |
-| `value` | string | no | Element AXValue |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
+Poll until an element matching the selector is present; returns {passed:true} or isError on timeout.
 
-### `read_all_text`
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `cdp`, `webkit` | **Annotations:** read-only
 
-Read all visible text strings from elements of a given role (default AXStaticText), in tree order, dropping empties. Returns {count, texts:[...]}. Use to verify on-screen content cheaply (e.g. confirm a paragraph or list rendered) instead of a screenshot. Searches the whole app by default; pass scope:'window' for just the focused window. Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `description` | string | no | - | Exact description/aria-label match |
+| `descriptionContains` | string | no | - | Case-insensitive substring match on description |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `identifier` | string | no | - | Accessibility identifier or DOM id/data-testid |
+| `includeMenus` | boolean | no | `false` | Include menu bar items in app-scoped AX searches |
+| `index` | integer | no | - | 0-based index when multiple elements match (default 0) |
+| `labelContains` | string | no | - | Case-insensitive substring match across title, description, help, and value |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `pollInterval` | number | no | `0.5` | Poll interval in seconds |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `role` | string | no | - | Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField') |
+| `scope` | string (`window` \| `app`) | no | `app` | Search scope: 'window' (focused window) or 'app' (all windows). Default 'app' |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `timeout` | number | no | `7` | Seconds to poll before failing |
+| `title` | string | no | - | Exact title match |
+| `titleContains` | string | no | - | Case-insensitive substring match on title |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `value` | string | no | - | Element value match |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `maxResults` | integer | no | Max strings to return (default 200) |
-| `role` | string | no | AX role to collect (default 'AXStaticText') |
-| `scope` | string (`window` \| `app`) | no | Search scope: 'window' (focused window only — faster) or 'app' (all windows + menu bar). Default 'app'. |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
+**Returns:** `{passed: true, elapsed, backend?, id?, role?, label?} or isError.`
 
 ## Input
 
 ### `click`
 
-Click a UI element (AX press action) or at screen coordinates. PREFER `elementId` from a prior snapshot/describe_screen — it acts on that exact element with no tree search, and it is both faster and more reliable than a selector. Fall back to selectors only for elements you have not snapshotted: role+title/identifier when known, labelContains when you see the text on-screen but don't know which AX attribute carries it (common with SwiftUI buttons that stash labels in AXDescription); a selector matching nothing in a rendered UI fails fast; one that may just not have rendered yet retries until `timeout`. Element searches default to the focused window (scope:'window'); pass scope:'app' to search every window of the app. The menu bar is NOT searched even then (closed menu items would match every 'Save'/'Close'): add includeMenus:true, or use an AXMenu* role, or use navigate_menu. Issuing several clicks? Send them as one `run_steps` call rather than one call each. BACKGROUND-SAFE BY DEFAULT: the element path uses AXPress and the coordinate path posts to the target PID — neither moves the user's mouse cursor, brings the app forward, nor steals keyboard focus. Set foreground:true ONLY for apps that ignore targeted events (Electron/games) — that activates the app and injects a global click (moves the real cursor). Auto-routes: CDP click for web refs, bpy select for Blender scene ids, idb tap for iOS; you do not pick the backend. Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
+Click an element by elementId, selector, or coordinates across AX, WebKit, CDP, Blender, and iOS Simulator. Background-safe by default.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `description` | string | no | Exact AXDescription match (SwiftUI Button labels often land here) |
-| `descriptionContains` | string | no | Partial AXDescription match (case-insensitive) |
-| `elementId` | string | no | Handle id (e.g. 'e7') from a prior snapshot/describe_screen — acts on that element directly, skipping the search |
-| `foreground` | boolean | no | Default false (background-safe). When true, activates the app and injects a global click (moves the real cursor) — use only for apps that ignore PID-targeted events. |
-| `identifier` | string | no | Accessibility identifier (.accessibilityIdentifier in SwiftUI) |
-| `index` | integer | no | 0-based index to pick the Nth of several identical matches (default first) |
-| `labelContains` | string | no | Substring across title/description/help/value — use when you see the text but don't know which AX attribute carries it |
-| `role` | string | no | AX role (e.g. 'AXButton', 'AXTextField', 'AXStaticText') |
-| `scope` | string (`window` \| `app`) | no | Search scope: 'window' (focused window, default) or 'app' (all windows; the menu bar only with includeMenus or an AXMenu* role) |
-| `timeout` | number | no | Seconds to keep retrying the element find before reporting a miss (default 4) |
-| `title` | string | no | Exact AXTitle match |
-| `titleContains` | string | no | Partial AXTitle match (case-insensitive) |
-| `value` | string | no | Element AXValue |
-| `x` | number | no | X coordinate (screen points) for coordinate click |
-| `y` | number | no | Y coordinate (screen points) for coordinate click |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `cdp`, `webkit`, `blender`, `ios-sim`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `description` | string | no | - | Exact description/aria-label match |
+| `descriptionContains` | string | no | - | Case-insensitive substring match on description |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `elementId` | string | no | - | Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted |
+| `foreground` | boolean | no | `false` | When true, allow activating the app and using global HID input (refused while Focus Guard is on) |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `identifier` | string | no | - | Accessibility identifier or DOM id/data-testid |
+| `includeMenus` | boolean | no | `false` | Include menu bar items in app-scoped AX searches |
+| `index` | integer | no | - | 0-based index when multiple elements match (default 0) |
+| `labelContains` | string | no | - | Case-insensitive substring match across title, description, help, and value |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `role` | string | no | - | Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField') |
+| `scope` | string (`window` \| `app`) | no | `window` | Search scope: 'window' (focused window) or 'app' (all windows). Default 'window' |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `timeout` | number | no | `4` | Seconds to retry selector lookup before failing |
+| `title` | string | no | - | Exact title match |
+| `titleContains` | string | no | - | Case-insensitive substring match on title |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `value` | string | no | - | Element value match |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
+| `x` | number | no | - | X coordinate (screen points for AX, viewport CSS pixels for WebKit/CDP) |
+| `y` | number | no | - | Y coordinate (screen points for AX, viewport CSS pixels for WebKit/CDP) |
+
+**Returns:** `{success, method, backend?, ...}.`
 
 ### `double_click`
 
-Double-click a UI element or at coordinates. BACKGROUND-SAFE BY DEFAULT: prefers two AX press actions; the coordinate fallback posts to the target PID (no cursor move, no activation, no focus steal). Accepts the same matchers as click (role/title/identifier/description/labelContains) plus `elementId` and `scope`. Set foreground:true only for apps that ignore PID-targeted events (activates + global double-click, moves the real cursor). Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
+Double-click an element by elementId, selector, or coordinates across AX, WebKit, and CDP. Background-safe by default.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `description` | string | no | Exact AXDescription match (SwiftUI Button labels often land here) |
-| `descriptionContains` | string | no | Partial AXDescription match (case-insensitive) |
-| `elementId` | string | no | Handle id from a prior snapshot/describe_screen — acts on that element directly |
-| `foreground` | boolean | no | Default false (background-safe). When true, activates the app and injects a global double-click (moves the real cursor). |
-| `identifier` | string | no | Accessibility identifier (.accessibilityIdentifier in SwiftUI) |
-| `index` | integer | no | 0-based index to pick the Nth of several identical matches (default first) |
-| `labelContains` | string | no | Substring across title/description/help/value — use when you see the text but don't know which AX attribute carries it |
-| `role` | string | no | AX role (e.g. 'AXButton', 'AXTextField', 'AXStaticText') |
-| `scope` | string (`window` \| `app`) | no | Search scope: 'window' (default) or 'app' |
-| `timeout` | number | no | Seconds to keep retrying the element find (default 4) |
-| `title` | string | no | Exact AXTitle match |
-| `titleContains` | string | no | Partial AXTitle match (case-insensitive) |
-| `value` | string | no | Element AXValue |
-| `x` | number | no | X coordinate |
-| `y` | number | no | Y coordinate |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `cdp`, `webkit`
 
-### `right_click`
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `description` | string | no | - | Exact description/aria-label match |
+| `descriptionContains` | string | no | - | Case-insensitive substring match on description |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `elementId` | string | no | - | Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted |
+| `foreground` | boolean | no | `false` | When true, allow activating the app and using global HID input (refused while Focus Guard is on) |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `identifier` | string | no | - | Accessibility identifier or DOM id/data-testid |
+| `includeMenus` | boolean | no | `false` | Include menu bar items in app-scoped AX searches |
+| `index` | integer | no | - | 0-based index when multiple elements match (default 0) |
+| `labelContains` | string | no | - | Case-insensitive substring match across title, description, help, and value |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `role` | string | no | - | Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField') |
+| `scope` | string (`window` \| `app`) | no | `window` | Search scope: 'window' (focused window) or 'app' (all windows). Default 'window' |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `timeout` | number | no | `4` | Seconds to retry selector lookup before failing |
+| `title` | string | no | - | Exact title match |
+| `titleContains` | string | no | - | Case-insensitive substring match on title |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `value` | string | no | - | Element value match |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
+| `x` | number | no | - | X coordinate |
+| `y` | number | no | - | Y coordinate |
 
-Right-click a UI element (AX showMenu) or at coordinates to open a context menu. BACKGROUND-SAFE BY DEFAULT: the element path uses AXShowMenu and the coordinate path posts to the target PID — no cursor move, no activation, no focus steal. Accepts the same matchers as click plus `elementId` and `scope`. Set foreground:true only for apps that ignore PID-targeted events (activates + global right-click, moves the real cursor).
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `description` | string | no | Exact AXDescription match (SwiftUI Button labels often land here) |
-| `descriptionContains` | string | no | Partial AXDescription match (case-insensitive) |
-| `elementId` | string | no | Handle id from a prior snapshot/describe_screen — acts on that element directly |
-| `foreground` | boolean | no | Default false (background-safe). When true, activates the app and injects a global right-click (moves the real cursor). |
-| `identifier` | string | no | Accessibility identifier (.accessibilityIdentifier in SwiftUI) |
-| `index` | integer | no | 0-based index to pick the Nth of several identical matches (default first) |
-| `labelContains` | string | no | Substring across title/description/help/value — use when you see the text but don't know which AX attribute carries it |
-| `role` | string | no | AX role (e.g. 'AXButton', 'AXTextField', 'AXStaticText') |
-| `scope` | string (`window` \| `app`) | no | Search scope: 'window' (default) or 'app' |
-| `timeout` | number | no | Seconds to keep retrying the element find (default 4) |
-| `title` | string | no | Exact AXTitle match |
-| `titleContains` | string | no | Partial AXTitle match (case-insensitive) |
-| `value` | string | no | Element AXValue |
-| `x` | number | no | X coordinate |
-| `y` | number | no | Y coordinate |
-
-### `type_text`
-
-Type text into the focused element, or into a specific element matched by selector/elementId. BACKGROUND-SAFE BY DEFAULT: for AXTextField/AXTextArea the value is set directly via AX (replaces the field, no keystrokes, no focus steal); a search field additionally gets its action fired, because setting the string alone changes the text without running the search. When AX-set is rejected (e.g. some SwiftUI fields) the keyboard fallback focuses the control via AX (kAXFocusedAttribute, no app activation) and delivers keystrokes to the target PID — the user's keyboard focus and cursor are never disturbed. THE WRITE IS THEN READ BACK: `verified:true` means the text is observably in the field, an error means it demonstrably is not, and `verified:false` means the element exposes no readable value so you must confirm with read_text/assert_value (common for web content). By default the fallback CLEARS the field first (Cmd+A then forward-delete) so re-running does not double the text — pass append:true to keep existing content and append instead. Set foreground:true only for apps that ignore PID-targeted keys (activates the app and types via the global HID stream). Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `text` | string | yes | Text to type |
-| `append` | boolean | no | Keyboard fallback only: when true, keep existing field content and append; when false (default), clear the field first so re-running does not double the text |
-| `description` | string | no | Exact AXDescription match (SwiftUI Button labels often land here) |
-| `descriptionContains` | string | no | Partial AXDescription match (case-insensitive) |
-| `elementId` | string | no | Handle id from a prior snapshot/describe_screen — focuses/sets that element directly |
-| `foreground` | boolean | no | Default false (background-safe). When true, activates the app and types via the global HID stream — use only for apps that ignore PID-targeted keys. |
-| `identifier` | string | no | Accessibility identifier (.accessibilityIdentifier in SwiftUI) |
-| `index` | integer | no | 0-based index to pick the Nth of several identical matches (default first) |
-| `labelContains` | string | no | Substring across title/description/help/value — use when you see the text but don't know which AX attribute carries it |
-| `role` | string | no | AX role (e.g. 'AXButton', 'AXTextField', 'AXStaticText') |
-| `scope` | string (`window` \| `app`) | no | Search scope: 'window' (default) or 'app' |
-| `timeout` | number | no | Seconds to keep retrying the element find (default 4) |
-| `title` | string | no | Exact AXTitle match |
-| `titleContains` | string | no | Partial AXTitle match (case-insensitive) |
-| `value` | string | no | Element AXValue |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
+**Returns:** `{success, method, backend?, ...}.`
 
 ### `perform_action`
 
-Escape hatch: perform ANY accessibility action a control exposes, not just the ones with a dedicated tool. Call it WITHOUT `action` first to discover what the element supports — it returns the action list with a short gloss for each, plus the element's role, subrole and current value. Then call it again with one of those names. Use this for controls the standard tools cannot drive: AXIncrement/AXDecrement on steppers and sliders, AXPick on combo box items, AXConfirm to commit a field, AXRaise on a window, AXCancel to dismiss. The action vocabulary is the platform's own and is NOT portable across backends — discovery mode is how you find the right name on whichever platform you are on. BACKGROUND-SAFE: an accessibility action is delivered to the control directly, so nothing moves the cursor, activates the app, or steals focus.
+Perform any native accessibility action exposed by a control (omit action to discover supported actions). Background-safe.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `action` | string | no | Accessibility action name (e.g. 'AXPress', 'AXIncrement', 'AXConfirm'). Omit to list what this element supports instead of performing anything. |
-| `description` | string | no | Exact AXDescription match (SwiftUI Button labels often land here) |
-| `descriptionContains` | string | no | Partial AXDescription match (case-insensitive) |
-| `elementId` | string | no | Handle id from a prior snapshot/describe_screen — acts on that element directly |
-| `identifier` | string | no | Accessibility identifier (.accessibilityIdentifier in SwiftUI) |
-| `index` | integer | no | 0-based index to pick the Nth of several identical matches (default first) |
-| `labelContains` | string | no | Substring across title/description/help/value — use when you see the text but don't know which AX attribute carries it |
-| `role` | string | no | AX role (e.g. 'AXButton', 'AXTextField', 'AXStaticText') |
-| `scope` | string (`window` \| `app`) | no | Search scope: 'window' (default) or 'app' |
-| `timeout` | number | no | Seconds to keep retrying the element find (default 4) |
-| `title` | string | no | Exact AXTitle match |
-| `titleContains` | string | no | Partial AXTitle match (case-insensitive) |
-| `value` | string | no | Element AXValue |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`
 
-This is the one tool whose vocabulary is deliberately **not** portable. The macOS backend
-speaks accessibility action names (`AXPress`, `AXIncrement`, `AXPick`); the Windows backend
-speaks UI Automation pattern actions (`Invoke`, `Toggle`, `Increment`, `Expand`, `Select`).
-Translating between them would put back exactly the ceiling the tool exists to remove — the
-point of an escape hatch is reaching what the platform actually exposes. Discovery mode is
-what keeps that usable: ask the element what it supports, read the gloss, then ask for one
-of the names it gave you.
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `action` | string | no | - | Platform accessibility action name (e.g. 'AXPress', 'AXIncrement', 'Invoke'). Omit to list supported actions. |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `description` | string | no | - | Exact description/aria-label match |
+| `descriptionContains` | string | no | - | Case-insensitive substring match on description |
+| `elementId` | string | no | - | Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted |
+| `identifier` | string | no | - | Accessibility identifier or DOM id/data-testid |
+| `includeMenus` | boolean | no | `false` | Include menu bar items in app-scoped AX searches |
+| `index` | integer | no | - | 0-based index when multiple elements match (default 0) |
+| `labelContains` | string | no | - | Case-insensitive substring match across title, description, help, and value |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `role` | string | no | - | Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField') |
+| `scope` | string (`window` \| `app`) | no | `window` | Search scope: 'window' (focused window) or 'app' (all windows). Default 'window' |
+| `timeout` | number | no | `4` | Seconds to retry selector lookup before failing |
+| `title` | string | no | - | Exact title match |
+| `titleContains` | string | no | - | Case-insensitive substring match on title |
+| `value` | string | no | - | Element value match |
 
-Two failures are reported rather than performed. An action the element does not advertise
-returns an error listing the ones it does, and an action on a disabled control returns an
-error instead of a no-op that reports success — the same trap
-[`navigate_menu`](#navigate_menu) closes for menu items.
+**Returns:** `Discovery: {role, subrole?, value?, actions: [{name, description}]}; Execution: {success, action, method}.`
 
-### `send_shortcut`
+### `right_click`
 
-Send a keyboard shortcut (e.g. Cmd+S, Cmd+Shift+Z) to the app. BACKGROUND-SAFE BY DEFAULT: the chord is delivered to the target PID via postToPid, so it lands in that app's queue WITHOUT bringing it forward, moving the cursor, or stealing the user's keyboard focus. CAVEAT: clipboard/responder-chain chords (Cmd+C/V/X, Select All) need an ACTIVE app and silently no-op in background apps — verify content with read_text/assert_value instead, or activate_app first for paste flows. Set foreground:true only for system-wide hotkeys or apps that ignore PID-targeted chords — that activates the app and posts to the global HID stream. Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
+Right-click (context menu) an element by elementId, selector, or coordinates. Background-safe by default.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `key` | string | yes | Key name (e.g. 's', 'z', 'return', 'tab', 'f5') |
-| `foreground` | boolean | no | Default false (background-safe). When true, activates the app and posts the chord to the global HID stream — use for system-wide hotkeys or apps that ignore PID-targeted chords. |
-| `modifiers` | array | no | Modifier keys: 'cmd', 'shift', 'opt'/'alt', 'ctrl' |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `description` | string | no | - | Exact description/aria-label match |
+| `descriptionContains` | string | no | - | Case-insensitive substring match on description |
+| `elementId` | string | no | - | Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted |
+| `foreground` | boolean | no | `false` | When true, allow activating the app and using global HID input (refused while Focus Guard is on) |
+| `identifier` | string | no | - | Accessibility identifier or DOM id/data-testid |
+| `includeMenus` | boolean | no | `false` | Include menu bar items in app-scoped AX searches |
+| `index` | integer | no | - | 0-based index when multiple elements match (default 0) |
+| `labelContains` | string | no | - | Case-insensitive substring match across title, description, help, and value |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `role` | string | no | - | Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField') |
+| `scope` | string (`window` \| `app`) | no | `window` | Search scope: 'window' (focused window) or 'app' (all windows). Default 'window' |
+| `timeout` | number | no | `4` | Seconds to retry selector lookup before failing |
+| `title` | string | no | - | Exact title match |
+| `titleContains` | string | no | - | Case-insensitive substring match on title |
+| `value` | string | no | - | Element value match |
+| `x` | number | no | - | X coordinate |
+| `y` | number | no | - | Y coordinate |
+
+**Returns:** `{success, method, ...}.`
 
 ### `scroll`
 
-Scroll at a specific position within an app window. Use negative deltaY to scroll down, positive to scroll up. BACKGROUND-SAFE BY DEFAULT: the scroll-wheel event is delivered to the target PID with no cursor warp and no app activation — the user's mouse and focus are untouched. Set foreground:true only for apps that ignore PID-targeted scrolls (activates the app, warps the real cursor to the point, and scrolls via the global HID stream). Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
+Scroll vertically or horizontally (accepts float deltas; negative deltaY scrolls down) at coordinates, on a matched element, or on a WebKit/CDP page. Background-safe by default.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `deltaY` | number | yes | Vertical scroll amount (negative = down) |
-| `x` | number | yes | X coordinate |
-| `y` | number | yes | Y coordinate |
-| `deltaX` | number | no | Horizontal scroll amount (default 0) |
-| `foreground` | boolean | no | Default false (background-safe). When true, activates the app and scrolls via the global HID stream (moves the real cursor). |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `cdp`, `webkit`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `deltaX` | number | no | `0` | Horizontal scroll amount |
+| `deltaY` | number | yes | - | Vertical scroll amount (negative = down, positive = up) |
+| `description` | string | no | - | Exact description/aria-label match |
+| `descriptionContains` | string | no | - | Case-insensitive substring match on description |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `elementId` | string | no | - | Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted |
+| `foreground` | boolean | no | `false` | When true, allow activating the app and using global HID input (refused while Focus Guard is on) |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `identifier` | string | no | - | Accessibility identifier or DOM id/data-testid |
+| `includeMenus` | boolean | no | `false` | Include menu bar items in app-scoped AX searches |
+| `index` | integer | no | - | 0-based index when multiple elements match (default 0) |
+| `labelContains` | string | no | - | Case-insensitive substring match across title, description, help, and value |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `role` | string | no | - | Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField') |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `title` | string | no | - | Exact title match |
+| `titleContains` | string | no | - | Case-insensitive substring match on title |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `value` | string | no | - | Element value match |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
+| `x` | number | no | - | X coordinate (required for coordinate-based native AX scroll; optional on web/selector scroll) |
+| `y` | number | no | - | Y coordinate (required for coordinate-based native AX scroll; optional on web/selector scroll) |
+
+**Returns:** `{success, method?, scrollX?, scrollY?, backend?}.`
 
 ### `scroll_until_visible`
 
-Scroll until an element matching the selector is on-screen. BACKGROUND-SAFE: prefers the native one-call AXScrollToVisible (pure AX, no input events); the wheel-scroll fallback is delivered to the target PID without warping the cursor or activating the app. Re-checks the element's frame against the focused window bounds, up to maxScrolls/timeout. Returns offscreen:true if the element exists but stays outside the window; errors if never found. Set foreground:true only for apps that ignore PID-targeted scrolls (activates + global HID, moves the real cursor).
+Scroll until a matching element becomes visible within the window or timeout expires. Errors if never visible.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `description` | string | no | Exact AXDescription match (SwiftUI Button labels often land here) |
-| `descriptionContains` | string | no | Partial AXDescription match (case-insensitive) |
-| `direction` | string (`down` \| `up`) | no | Scroll direction (default 'down') |
-| `foreground` | boolean | no | Default false (background-safe). When true, activates the app and uses global-HID wheel scrolls for the fallback (moves the real cursor). |
-| `identifier` | string | no | Accessibility identifier (.accessibilityIdentifier in SwiftUI) |
-| `index` | integer | no | 0-based index to pick the Nth of several identical matches (default first) |
-| `labelContains` | string | no | Substring across title/description/help/value — use when you see the text but don't know which AX attribute carries it |
-| `maxScrolls` | integer | no | Maximum scroll steps (default 20) |
-| `role` | string | no | AX role (e.g. 'AXButton', 'AXTextField', 'AXStaticText') |
-| `scope` | string (`window` \| `app`) | no | Search scope: 'window' (default) or 'app' |
-| `timeout` | number | no | Overall timeout in seconds (default 20) |
-| `title` | string | no | Exact AXTitle match |
-| `titleContains` | string | no | Partial AXTitle match (case-insensitive) |
-| `value` | string | no | Element AXValue |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `description` | string | no | - | Exact description/aria-label match |
+| `descriptionContains` | string | no | - | Case-insensitive substring match on description |
+| `direction` | string (`down` \| `up`) | no | `down` | Scroll direction |
+| `foreground` | boolean | no | `false` | When true, allow activating the app and using global HID input (refused while Focus Guard is on) |
+| `identifier` | string | no | - | Accessibility identifier or DOM id/data-testid |
+| `includeMenus` | boolean | no | `false` | Include menu bar items in app-scoped AX searches |
+| `index` | integer | no | - | 0-based index when multiple elements match (default 0) |
+| `labelContains` | string | no | - | Case-insensitive substring match across title, description, help, and value |
+| `maxScrolls` | integer | no | `20` | Maximum scroll iterations |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `role` | string | no | - | Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField') |
+| `scope` | string (`window` \| `app`) | no | `window` | Search scope: 'window' (focused window) or 'app' (all windows). Default 'window' |
+| `timeout` | number | no | `20` | Overall timeout in seconds |
+| `title` | string | no | - | Exact title match |
+| `titleContains` | string | no | - | Case-insensitive substring match on title |
+| `value` | string | no | - | Element value match |
+
+**Returns:** `{success, scrolls, frame?}.`
+
+### `send_shortcut`
+
+Send a keyboard shortcut chord to the target application or WebKit page. Background-safe by default.
+
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `webkit`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `foreground` | boolean | no | `false` | When true, allow activating the app and using global HID input (refused while Focus Guard is on) |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `key` | string | yes | - | Key name (e.g. 's', 'return', 'escape', 'tab', 'f5') |
+| `modifiers` | array<string> | no | - | Modifier keys: 'cmd', 'shift', 'opt'/'alt', 'ctrl' |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
+
+**Returns:** `{success, method}.`
 
 ### `swipe`
 
-Swipe gesture from one point to another (implemented as a mouse drag). BACKGROUND-SAFE BY DEFAULT: the drag events are delivered to the target PID without warping the real cursor or activating the app. NOTE: drags are the least reliable synthetic gesture — many apps poll the real OS pointer mid-drag, so a PID-targeted drag with a stationary cursor can desync; if the gesture doesn't take, set foreground:true to activate the app and drag via the global HID stream (which moves the real cursor).
+Drag or swipe gesture from (startX, startY) to (endX, endY). Replaces legacy drag_drop. Background-safe by default.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `endX` | number | yes | End X coordinate |
-| `endY` | number | yes | End Y coordinate |
-| `startX` | number | yes | Start X coordinate |
-| `startY` | number | yes | Start Y coordinate |
-| `duration` | number | no | Duration in seconds (default 0.3, clamped to 0-5) |
-| `foreground` | boolean | no | Default false (background-safe). When true, activates the app and drags via the global HID stream (moves the real cursor). |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`
 
-### `drag_drop`
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `duration` | number | no | `0.3` | Gesture duration in seconds (0-5) |
+| `endX` | number | yes | - | End X coordinate |
+| `endY` | number | yes | - | End Y coordinate |
+| `foreground` | boolean | no | `false` | When true, allow activating the app and using global HID input (refused while Focus Guard is on) |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `startX` | number | yes | - | Start X coordinate |
+| `startY` | number | yes | - | Start Y coordinate |
 
-Drag from one position and drop at another. BACKGROUND-SAFE BY DEFAULT: the drag events are delivered to the target PID without warping the real cursor or activating the app. NOTE: drags are the least reliable synthetic gesture — many apps poll the real OS pointer mid-drag, so a PID-targeted drag with a stationary cursor can desync; if the drop doesn't take, set foreground:true to activate the app and drag via the global HID stream (which moves the real cursor).
+**Returns:** `{success, method}.`
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `fromX` | number | yes | Source X |
-| `fromY` | number | yes | Source Y |
-| `toX` | number | yes | Target X |
-| `toY` | number | yes | Target Y |
-| `foreground` | boolean | no | Default false (background-safe). When true, activates the app and drags via the global HID stream (moves the real cursor). |
+### `type_text`
+
+Type or set text into a target element (by elementId or selector) or focused input across AX, WebKit, CDP, and iOS Simulator. Replaces by default; pass append:true to keep existing content.
+
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `cdp`, `webkit`, `ios-sim`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `append` | boolean | no | `false` | Keep existing field content and append instead of replacing |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `description` | string | no | - | Exact description/aria-label match |
+| `descriptionContains` | string | no | - | Case-insensitive substring match on description |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `elementId` | string | no | - | Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted |
+| `foreground` | boolean | no | `false` | When true, allow activating the app and using global HID input (refused while Focus Guard is on) |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `identifier` | string | no | - | Accessibility identifier or DOM id/data-testid |
+| `includeMenus` | boolean | no | `false` | Include menu bar items in app-scoped AX searches |
+| `index` | integer | no | - | 0-based index when multiple elements match (default 0) |
+| `labelContains` | string | no | - | Case-insensitive substring match across title, description, help, and value |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `role` | string | no | - | Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField') |
+| `scope` | string (`window` \| `app`) | no | `window` | Search scope: 'window' (focused window) or 'app' (all windows). Default 'window' |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `text` | string | yes | - | Text to enter |
+| `timeout` | number | no | `4` | Seconds to retry selector lookup before failing |
+| `title` | string | no | - | Exact title match |
+| `titleContains` | string | no | - | Case-insensitive substring match on title |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `value` | string | no | - | Element value match |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
+
+**Returns:** `{success, method, typed?, verified?, backend?}.`
 
 ## Windows
 
-### `list_windows`
-
-List an app's windows (or every app's, if `app` is omitted). Each entry carries a `source`: 'accessibility' windows are fully manipulable and their `index` is the one windowIndex/set_window_bounds/minimize_window/restore_window address; 'focusedWindow' and 'windowServer' entries have NO index because macOS hides windows on an inactive Space from the accessibility window list — they are real and can still be screenshot by windowTitle, but no AX operation reaches them. A `note` explains the situation whenever such entries appear.
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | no | Bundle ID, app name, or PID (optional, lists all if omitted) |
-
-macOS excludes windows on an **inactive Space** from an app element's accessibility
-window list, and an app that has never been frontmost exposes no focused window either.
-That is a system behaviour, not an AgentController limitation — the same zero-window
-answer comes back from any process holding the accessibility permission. With one app
-fullscreen, every other app's windows disappear from the accessibility layer at once.
-
-Rather than report an empty list for an app whose windows are plainly on screen,
-enumeration falls through three tiers:
-
-| `source` | Recovered from | Has `index` | What still works |
-|---|---|---|---|
-| `accessibility` | `kAXWindows` | yes | everything |
-| `focusedWindow` | `kAXFocusedWindow` | no | reads, snapshots, `screenshot_window` by `windowTitle` |
-| `windowServer` | `CGWindowListCopyWindowInfo` | no | `screenshot_window` by `windowTitle` |
-
-Only `accessibility` entries can be moved, resized, minimized or restored, so only they
-carry an index. To get full access to a window in a lower tier, bring its Space forward
-or `activate_app` it.
-
-The `windowServer` tier trades precision for coverage, and the trade is deliberate. It
-cannot distinguish a window on an inactive Space from one the app has ordered out but not
-destroyed — AppKit keeps a dismissed panel around for reuse, and it stays in the window
-list. Both look identical from outside the app, and no window-server query separates them.
-So read a `windowServer` entry as "the app owns a window of this size and title", not as
-"this window is on screen". That is a small, labelled inaccuracy; the alternative it
-replaced was reporting zero windows for an app whose window the user is looking at.
-
 ### `get_window_bounds`
 
-Get the position and size of an app window Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
+Get the position and size of an app window, or the viewport size of a WebKit page.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `windowIndex` | integer | no | Window index (default 0) |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `webkit` | **Annotations:** read-only
 
-### `set_window_bounds`
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
+| `windowIndex` | integer | no | `0` | 0-based window index |
 
-Set the position and/or size of an app window. A full-screen Safari window, or one on another Space, is refused with the reason: open_url (or url on a snapshot) tries a normal window that can be resized. Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
+**Returns:** `{x, y, width, height, viewport?, backend?}.`
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `height` | number | no | Height |
-| `width` | number | no | Width |
-| `windowIndex` | integer | no | Window index (default 0) |
-| `x` | number | no | X position |
-| `y` | number | no | Y position |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
+### `list_windows`
+
+List windows for a specific app (or all apps when omitted), labeled with accessibility source and index.
+
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax` | **Annotations:** read-only
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+
+**Returns:** `{count, windows: [{index?, title, app, pid, bounds, minimized?, source?}], note?}.`
 
 ### `minimize_window`
 
-Minimize an app window to the Dock
+Minimize an application window.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `windowIndex` | integer | no | Window index (default 0) |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `windowIndex` | integer | no | `0` | 0-based window index |
+
+**Returns:** `{success, minimized: true}.`
 
 ### `restore_window`
 
-Restore a minimized window from the Dock
+Restore a minimized application window.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `windowIndex` | integer | no | Window index (default 0) |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `windowIndex` | integer | no | `0` | 0-based window index |
+
+**Returns:** `{success, minimized: false}.`
+
+### `set_window_bounds`
+
+Move (x+y) and/or resize (width+height) an app window or WebKit viewport. Rejects partial single-axis updates on native windows.
+
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `webkit`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | Window or viewport height (must pair with width on native AX) |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `width` | number | no | - | Window or viewport width (must pair with height on native AX) |
+| `windowIndex` | integer | no | `0` | 0-based window index |
+| `x` | number | no | - | Window X position (must pair with y) |
+| `y` | number | no | - | Window Y position (must pair with x) |
+
+**Returns:** `{success, bounds?, viewport?, backend?}.`
 
 ## Screenshots & video
 
-### `screenshot_window`
-
-Capture a screenshot of a specific app window. Works in the background — the window does NOT need to be frontmost and can be fully covered by other windows (capture reads the window's own backing store). Minimized windows cannot be captured (call restore_window first). Default window is the app's focused window; pick another with windowTitle (windows sharing a title resolve to the focused one if it has that title, else the largest on-screen one) or windowIndex (index into list_windows order, exact even for duplicate titles). A full-screen or other-Space Safari window cannot be captured: the call fails at once and says what to do, and with `url` the server tries a fresh normal window in the background and captures that. Returns a JPEG by default (downscaled to keep payloads small); pass format/maxLongestSide/quality to override. Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `format` | string (`png` \| `jpeg`) | no | Image format. Default 'jpeg' (typically 20-50x smaller than PNG). |
-| `maxLongestSide` | integer | no | Cap the longest image side in pixels, preserving aspect ratio. Default ~1400 to keep payloads small. |
-| `maxWidth` | integer | no | Alias for maxLongestSide. |
-| `quality` | number | no | JPEG quality 0-1. Default 0.7. Ignored for PNG. |
-| `windowIndex` | integer | no | Window index in the app's AX window order (same as list_windows), for windows with duplicate/empty titles |
-| `windowTitle` | string | no | Specific window title (optional; default = most plausible main window) |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
-
-Some apps release their window's backing surface while the window is off-screen, and then
-there is nothing to capture. Browsers and GPU-composited apps do it most reliably —
-confirmed with Safari and with Ghostty — while TextEdit in the identical off-screen state
-captures fine, so this is per-app behaviour rather than a rule about off-screen windows.
-ScreenCaptureKit reports it as "Failed to start stream due to audio/video capture
-failure", which reads like a permission problem and is not one —
-`check_permissions` still reports screen recording, and `screenshot_screen` still works.
-`screenshot_window` translates the failure into that diagnosis and names the workarounds:
-`screenshot_screen` if the window is visible on the current Space, `unhide_app` or
-`restore_window` if it is hidden or minimized, or `snapshot` / `read_all_text` to read the
-UI structurally instead of as pixels.
-
-There is no fallback to add here. `SCContentFilter(display:including:)` does return an
-image for such a window, and that image is a blank frame of the right dimensions — it
-would convert an honest error into a screenshot that passes every automated check and
-shows nothing. `CGWindowListCreateImage` is unavailable from the macOS 15 SDK onward.
-
 ### `screenshot_element`
 
-Capture a screenshot of a specific UI element by cropping its enclosing window to the element's bounds. Returns a JPEG by default. Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
+Capture a screenshot cropped to a UI element matched by elementId or selector. Supports outputPath.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `format` | string (`png` \| `jpeg`) | no | Image format. Default 'jpeg' (typically 20-50x smaller than PNG). |
-| `identifier` | string | no | Accessibility identifier |
-| `maxLongestSide` | integer | no | Cap the longest image side in pixels, preserving aspect ratio. Default ~1400 to keep payloads small. |
-| `maxWidth` | integer | no | Alias for maxLongestSide. |
-| `quality` | number | no | JPEG quality 0-1. Default 0.7. Ignored for PNG. |
-| `role` | string | no | AX role of the element |
-| `title` | string | no | Title of the element |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `cdp`, `webkit` | **Annotations:** read-only
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `description` | string | no | - | Exact description/aria-label match |
+| `descriptionContains` | string | no | - | Case-insensitive substring match on description |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `elementId` | string | no | - | Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted |
+| `format` | string (`jpeg` \| `png`) | no | `jpeg` | Image encoding format |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `identifier` | string | no | - | Accessibility identifier or DOM id/data-testid |
+| `includeMenus` | boolean | no | `false` | Include menu bar items in app-scoped AX searches |
+| `index` | integer | no | - | 0-based index when multiple elements match (default 0) |
+| `labelContains` | string | no | - | Case-insensitive substring match across title, description, help, and value |
+| `maxLongestSide` | integer | no | `1280` | Cap the longest image side in pixels preserving aspect ratio |
+| `outputPath` | string | no | - | Optional file path to write the image to disk and return metadata instead of inline base64 |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `quality` | number | no | `0.75` | JPEG quality 0.0-1.0 (ignored for PNG) |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `role` | string | no | - | Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField') |
+| `scope` | string (`window` \| `app`) | no | `app` | Search scope: 'window' (focused window) or 'app' (all windows). Default 'app' |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `title` | string | no | - | Exact title match |
+| `titleContains` | string | no | - | Case-insensitive substring match on title |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `value` | string | no | - | Element value match |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
+
+**Returns:** `Image content block (or {path, width, height, bytes, format, backend?} when outputPath is set).`
 
 ### `screenshot_screen`
 
-Capture a screenshot of the entire screen. Returns a JPEG by default (downscaled to keep payloads small).
+Capture a screenshot of an entire display. Supports outputPath.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `format` | string (`png` \| `jpeg`) | no | Image format. Default 'jpeg' (typically 20-50x smaller than PNG). |
-| `maxLongestSide` | integer | no | Cap the longest image side in pixels, preserving aspect ratio. Default ~1400 to keep payloads small. |
-| `maxWidth` | integer | no | Alias for maxLongestSide. |
-| `quality` | number | no | JPEG quality 0-1. Default 0.7. Ignored for PNG. |
-| `screenIndex` | integer | no | Screen index (default 0 = main display) |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `cdp` | **Annotations:** read-only
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `format` | string (`jpeg` \| `png`) | no | `jpeg` | Image encoding format |
+| `maxLongestSide` | integer | no | `1280` | Cap the longest image side in pixels preserving aspect ratio |
+| `outputPath` | string | no | - | Optional file path to write the image to disk and return metadata instead of inline base64 |
+| `quality` | number | no | `0.75` | JPEG quality 0.0-1.0 (ignored for PNG) |
+| `screenIndex` | integer | no | `0` | 0-based display index (0 = main display) |
+
+**Returns:** `Image content block (or {path, width, height, bytes, format} when outputPath is set).`
+
+### `screenshot_window`
+
+Capture a window or web page screenshot in the background (JPEG by default). Supports fullPage:true on WebKit/CDP and outputPath for zero-base64 file output.
+
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `cdp`, `webkit` | **Annotations:** read-only
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `format` | string (`jpeg` \| `png`) | no | `jpeg` | Image encoding format |
+| `fullPage` | boolean | no | `false` | WebKit/CDP: capture the entire scrollable page height instead of only the viewport |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `maxLongestSide` | integer | no | `1280` | Cap the longest image side in pixels preserving aspect ratio |
+| `outputPath` | string | no | - | Optional file path to write the image to disk and return metadata instead of inline base64 |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `quality` | number | no | `0.75` | JPEG quality 0.0-1.0 (ignored for PNG) |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
+| `windowIndex` | integer | no | - | 0-based AX window index |
+| `windowTitle` | string | no | - | Specific window title to capture |
+
+**Returns:** `Image content block (or {path, width, height, bytes, format, backend?} when outputPath is set).`
 
 ### `start_recording`
 
-Start recording a window to a .mov video (H.264, 30fps max, held to 4096px on the long edge) — visual evidence for a QA flow. Works in the background like screenshots (window can be covered; minimized windows won't record). One recording at a time; finish with stop_recording, which returns the file path. A recording stops by itself after maxSeconds (default 600, at most 3600) or when AgentController quits; stop_recording still returns the finished file. Requires macOS 15+.
+Start recording a window to an H.264 .mov file in the background (macOS 15+).
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `windowTitle` | string | no | Specific window title (optional; default = most plausible main window) |
+**Platforms:** macOS, Windows (unsupported stub), Linux (unsupported stub) | **Backends:** `ax`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `maxSeconds` | number | no | `600` | Automatic stop limit in seconds (default 600, max 3600) |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `windowTitle` | string | no | - | Specific window title to record |
+
+**Returns:** `{recording: true, path, maxSeconds}.`
 
 ### `stop_recording`
 
-Stop the window recording started with start_recording and finalize the .mov file. Returns {path, seconds}.
+Stop the active window recording and finalize the .mov file (macOS 15+).
 
-_No parameters._
+**Platforms:** macOS, Windows (unsupported stub), Linux (unsupported stub) | **Backends:** `ax`
+
+*No parameters.*
+
+**Returns:** `{path, seconds}.`
 
 ## Menus
 
-### `navigate_menu`
-
-Navigate and click a menu item by path (e.g. ['File', 'Save As...']). BACKGROUND-SAFE BY DEFAULT: the menu hierarchy is resolved by READING the AX tree (no menu ever opens on screen) and only the leaf item is pressed — no cursor move, no app activation, nothing visible. Apps that populate submenus lazily fall back to an AX press-descend walk automatically. A DISABLED leaf is reported as an ERROR rather than a false success: macOS returns 'press succeeded' for a greyed-out item, so an action whose precondition is unmet (no document open, nothing selected) and responder-chain items (Copy/Paste/Cut/Select All) in a non-active app used to look like they worked. Set foreground:true only for apps that expose their menu bar in the AX tree solely while frontmost.
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `menuPath` | array | yes | Array of menu item names (e.g. ['File', 'Save As...']) |
-| `foreground` | boolean | no | Default false (background-safe). When true, activates the app first — only needed for apps that populate their menu bar in the AX tree lazily when frontmost. |
-
 ### `get_menu_structure`
 
-Get the menu bar structure for an app
+Return an application's menu bar hierarchy.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | yes | Bundle ID, app name, or PID |
-| `maxDepth` | integer | no | Maximum depth (default 3) |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax` | **Annotations:** read-only
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `maxDepth` | integer | no | `3` | Maximum menu nesting depth |
+| `maxItems` | integer | no | `250` | Maximum menu nodes to return |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+
+**Returns:** `Menu hierarchy JSON object.`
+
+### `navigate_menu`
+
+Click a menu item by path (e.g. ['File', 'Save']) by reading the AX menu tree in the background. Fails on disabled items.
+
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `foreground` | boolean | no | `false` | When true, allow activating the app and using global HID input (refused while Focus Guard is on) |
+| `menuPath` | array<string> | yes | - | Ordered menu item labels |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+
+**Returns:** `{success, path, method}.`
 
 ## Clipboard
 
 ### `get_clipboard`
 
-Read the system clipboard's plain-text contents — verify that a copy/export action in the tested app actually produced the right text. NOTE: the clipboard is SYSTEM-WIDE shared state (the one thing background QA can't isolate); the user may have their own content there.
+Read the system clipboard's plain-text content.
 
-_No parameters._
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax` | **Annotations:** read-only
+
+*No parameters.*
+
+**Returns:** `{text}.`
 
 ### `set_clipboard`
 
-Replace the system clipboard with the given plain text — stage content for a paste step (e.g. set_clipboard then send_shortcut Cmd+V into the tested app). NOTE: this OVERWRITES the user's clipboard (system-wide shared state); use get_clipboard first if their content needs restoring afterwards.
+Replace the system clipboard's plain-text content (overwrites shared user clipboard).
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `text` | string | yes | Text to place on the clipboard |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax` | **Annotations:** destructive
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `text` | string | yes | - | Plain text to place on the clipboard |
+
+**Returns:** `{success: true}.`
 
 ## Flows
 
-### `run_steps`
-
-THE default way to drive a UI: run an ordered list of tool steps in ONE call instead of one call per action. Each step is {tool, args} naming any tool in this server. Returns {ran, failedAt?, results}. Nested screenshot/image payloads are omitted from step results by default so a batch stays token-cheap (includeNestedMedia:true to keep them). With stopOnError (default true) it aborts at the first step whose result isError; otherwise it runs them all. Pair it with a single `snapshot` — take the element ids from the snapshot, then send the whole click → type → click → assert sequence as one run_steps. Steps may name DIFFERENT `app` values, so driving several apps is still one call. Every step re-enters the same dispatcher, so permission and Focus Guard rules apply exactly as they would to a direct call.
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `steps` | array | yes | Ordered steps. Each: {"tool": "<tool name>", "args": { ... }} |
-| `stopOnError` | boolean | no | Abort at the first failing step (default true) |
-| `includeNestedMedia` | boolean | no | Keep nested screenshot/image payloads in step results (default false) |
-
-### `save_flow`
-
-Persist a named flow (ordered list of {tool, args} steps) to disk for later replay with run_saved_flow. Overwrites an existing flow of the same name.
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `name` | string | yes | Flow name (used as the filename) |
-| `steps` | array | yes | Ordered steps, same shape as run_steps |
-
 ### `list_flows`
 
-List the names of saved flows that can be replayed with run_saved_flow.
+List saved flow names available for run_saved_flow.
 
-_No parameters._
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax` | **Annotations:** read-only
+
+*No parameters.*
+
+**Returns:** `{flows: [string], count}.`
 
 ### `run_saved_flow`
 
-Load a saved flow by name and run it through the same engine as run_steps. Returns {ran, failedAt?, results}.
+Load a saved flow by name and execute it through run_steps.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `name` | string | yes | Saved flow name |
-| `stopOnError` | boolean | no | Abort at the first failing step (default true) |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `includeNestedMedia` | boolean | no | `false` | Keep nested base64 media payloads in step results |
+| `name` | string | yes | - | Saved flow name |
+| `stopOnError` | boolean | no | `true` | Abort at the first failing step |
+
+**Returns:** `{ran, failedAt?, results}.`
+
+### `run_steps`
+
+Run an ordered list of {tool, args} steps in one call with response-size budgeting.
+
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `includeNestedMedia` | boolean | no | `false` | Keep nested base64 media payloads in step results |
+| `steps` | array<object> | yes | - | Ordered step objects: {tool, args} |
+| `stopOnError` | boolean | no | `true` | Abort at the first failing step |
+
+**Returns:** `{ran, failedAt?, results: [{tool, isError, result, notices?}]}.`
+
+### `save_flow`
+
+Persist a named flow ({tool, args} step list) to disk for replay via run_saved_flow.
+
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `name` | string | yes | - | Flow name |
+| `steps` | array<object> | yes | - | Ordered step objects: {tool, args} |
+
+**Returns:** `{saved: true, name, steps}.`
 
 ## System
 
 ### `check_permissions`
 
-Check if AgentController has the required macOS permissions (Accessibility and Screen Recording)
+Check OS automation permissions (Accessibility and Screen Recording on macOS; display/capture backends on Linux/Windows).
 
-_No parameters._
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax` | **Annotations:** read-only
+
+*No parameters.*
+
+**Returns:** `{allGranted, accessibility, screenRecording, instructions?, ...}.`
 
 ## Routing
 
 ### `inspect_capabilities`
 
-Probe a target (bundle ID, PID, URL, or iOS simulator UDID) and return the best backend this MCP will use. Handshakes native sockets (Blender Lab/community, Chrome CDP, idb). Does not ask except to report multi-instance, missing add-on, or code-exec consent. Do not pick Playwright vs AX vs bpy vs idb — call this, or just snapshot/click, and the server routes.
+Probe a target (bundle ID, app name, PID, URL, browser, or simulator UDID) and return the backend AgentController will select.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `target` | string | no | Bundle ID, app name, PID, URL, or iOS simulator UDID |
-| `app` | string | no | Alias of target |
-| `url` | string | no | Page URL (forces the CDP backend) |
-| `udid` | string | no | iOS simulator UDID or 'booted' |
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax` | **Annotations:** read-only
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `target` | string | no | - | Alias of app/url/udid |
+| `udid` | string | no | - | iOS simulator UDID or 'booted' |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+
+**Returns:** `{target, backend, fallback, reason, endpoint?, protocol?, pid?, headless, ask?, candidates?}.`
 
 ### `run_app_code`
 
-Run a script on the auto-selected backend: Python in Blender (bpy) when the socket handshakes, JavaScript in a CDP page, otherwise an error pointing at AX run_steps. One script is the batch — do not issue one MCP call per primitive. First use per backend requires consent:true (RCE inside the app). Returns {backend, result}. Also works on the off-screen WebKit page: app:"webkit" (or browser:"webkit"); see open_url for its options.
+Execute JavaScript on a WebKit/CDP page (supports return and top-level await, full error stacks, output caps, per-origin consent) or Python (bpy) in Blender.
 
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `app` | string | no | Bundle ID, app name, PID, URL, or simulator UDID |
-| `target` | string | no | Alias of app |
-| `url` | string | no | Page URL for CDP JavaScript |
-| `headless` | boolean | no | With url: run in a private headless Chromium (no user logins, never visible) instead of the user's Chrome. |
-| `code` | string | yes | Python (Blender) or JavaScript (CDP) to execute |
-| `language` | string | no | Optional hint: python or javascript. Default is the backend's native language. |
-| `consent` | boolean | no | Required the first time per backend; persists after that. |
-| `profile` | string | no | WebKit only: the cookie and storage profile (default 'default'). A login made on a local page survives between calls and restarts. |
-| `page` | string | no | WebKit only: which page of the profile (default 'main'); each has its own viewport. |
-| `width` | number | no | WebKit only: viewport width in CSS pixels (1-8000). Kept until changed. |
-| `height` | number | no | WebKit only: viewport height in CSS pixels (1-8000). Kept until changed. |
-| `colorScheme` | string | no | WebKit only: prefers-color-scheme (default light). Kept until changed. |
-| `deviceScaleFactor` | number | no | WebKit only: device pixel ratio, 0.5-5 (default 2). Kept until changed. |
-| `allowFile` | boolean | no | WebKit only: let this call load a file: or data: URL. Default false: only http(s) and about:blank load, and a page's own links, popups and redirects never leave http(s). A file: page can read the files in its folder. |
+**Platforms:** macOS, Windows, Linux | **Backends:** `cdp`, `webkit`, `blender`
 
-## WebKit target
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `code` | string | yes | - | JavaScript (WebKit/CDP) or Python (Blender) snippet to execute |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `consent` | boolean | no | `false` | Grant execution consent for this backend/origin (persisted per origin) |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `maxOutputBytes` | integer | no | `32768` | Maximum serialized result bytes before truncation |
+| `outputPath` | string | no | - | Optional file path to write large result payloads to disk |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `target` | string | no | - | Alias of app/url |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
 
-Any tool in the table below also takes `browser:"webkit"` (or `app:"webkit"`, or `app:"webkit:<url>"`) and then acts on a page that WebKit renders inside AgentController itself, off screen: no window on any Space, no focus, no Dock or menu effect, and none of the user's browser logins. It is meant for Safari-like pixels of a local page (a dashboard on 127.0.0.1, a dev server, a file) at a chosen width, in light or dark, at a chosen pixel ratio.
+**Returns:** `{backend, result, truncated?, path?}.`
 
-| Call | On a WebKit target |
-|---|---|
-| `open_url` | Loads the page (waits for the load event, then `settleMs`, default 300 ms). A failed load is an error, never a screenshot of a blank page. The same URL is not reloaded unless `reload:true`. |
-| `snapshot`, `describe_screen`, `find_elements`, `wait_for_element`, `assert_visible`, `assert_not_visible` | Element ids from the page's DOM (links, buttons, inputs, ARIA widgets, shadow roots, pointer-cursor controls). An id from before a navigation or a later snapshot is refused with "call snapshot again". |
-| `click`, `double_click`, `type_text`, `send_shortcut`, `scroll` | Trusted mouse and key events sent straight to the view, so a page that checks `isTrusted` still works. `type_text` replaces the field's content (empty text deletes it, `\n` presses Return) and picks a `<select>` option by its text. Native select menus, file pickers and date pickers cannot be opened off screen. |
-| `read_text`, `read_all_text`, `run_app_code` | Page text and a JavaScript evaluator (`consent:true` the first time). |
-| `screenshot_window`, `screenshot_element` | A real WebKit snapshot at `deviceScaleFactor`, viewport only or `fullPage:true`. |
-| `set_window_bounds`, `get_window_bounds` | The viewport size in CSS pixels. |
+## Text extraction
 
-Options (on any call that names WebKit; viewport, colour scheme and pixel ratio stay until changed): `profile` (cookie and storage profile, default `default`; its own persistent store, so a login made on a local page survives between calls and restarts), `page` (several views per profile, default `main`), `width` / `height` (default 1440 x 900), `colorScheme` (`light`, `dark`, `system`; default `light`), `deviceScaleFactor` (default 2).
+### `read_all_text`
 
-The page sees itself as visible and its timers and animation frames run at full rate, so polling dashboards keep updating. Where the private WebKit calls that make this possible are missing, the result says what degraded. Pages idle for ten minutes are closed (`AGENTCONTROLLER_WEBKIT_IDLE_MINUTES`) and at most six are kept. Plain `http` is allowed for any host; certificates are still checked and no authentication or TLS challenge is answered by the view.
+Read visible text from an app window or web page with a unified {text, items, count, backend} payload.
 
-What a WebKit page may load: the tool caller can start `http(s)` URLs and `about:blank`; `file:` and `data:` need `allowFile:true` on the call (a `file:` page can read the files in its own folder, never above it). Everything the page starts itself is limited to web pages: links, `location` changes, redirects, `window.open` and `target=_blank` go to `http(s)` only (a popup opens in the same view), a jump to `file:`, `data:`, `blob:` or a custom scheme is cancelled and listed as `blocked` in the next result, and a download (an attachment or a response the view cannot show) is refused, never saved. Camera and microphone requests are denied. Web Inspector is off unless `AGENTCONTROLLER_WEBKIT_INSPECTABLE=1`. Tools that need a real app (menus, windows list, recording, clipboard, ...) answer "not supported on WebKit targets".
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `cdp`, `webkit` | **Annotations:** read-only
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `maxResults` | integer | no | `200` | Maximum text items to collect |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `role` | string | no | - | Native AX/UIA role filter (default 'AXStaticText' on macOS) |
+| `scope` | string (`window` \| `app`) | no | `app` | Search scope: 'window' (focused window) or 'app' (all windows). Default 'app' |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
+| `windowIndex` | integer | no | - | Optional 0-based window index for native targets |
+
+**Returns:** `{text, items, count, backend}.`
+
+### `read_text`
+
+Read the text or value of a single element matched by elementId or selector across AX, WebKit, and CDP.
+
+**Platforms:** macOS, Windows, Linux | **Backends:** `ax`, `cdp`, `webkit` | **Annotations:** read-only
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `allowFile` | boolean | no | `false` | WebKit only: allow loading file: or data: URLs for this call |
+| `app` | string | no | - | Target bundle ID, app name, PID string, URL, or simulator UDID |
+| `browser` | string | no | - | Browser target: 'webkit', 'safari', 'chrome', 'firefox', 'edge', 'brave', 'arc', bundle ID, or 'default' |
+| `colorScheme` | string (`light` \| `dark` \| `system`) | no | `light` | WebKit only: prefers-color-scheme |
+| `description` | string | no | - | Exact description/aria-label match |
+| `descriptionContains` | string | no | - | Case-insensitive substring match on description |
+| `deviceScaleFactor` | number | no | `2` | WebKit only: device pixel ratio (0.5-5) |
+| `elementId` | string | no | - | Element handle ID (e.g. 'e7') from snapshot; auto-resolves target app when omitted |
+| `headless` | boolean | no | `false` | When true with a URL, run in an isolated headless Chromium instead of the user's browser |
+| `height` | number | no | - | WebKit only: viewport height in CSS pixels (1-8000) |
+| `identifier` | string | no | - | Accessibility identifier or DOM id/data-testid |
+| `includeMenus` | boolean | no | `false` | Include menu bar items in app-scoped AX searches |
+| `index` | integer | no | - | 0-based index when multiple elements match (default 0) |
+| `labelContains` | string | no | - | Case-insensitive substring match across title, description, help, and value |
+| `page` | string | no | `main` | WebKit only: named page within the profile |
+| `pid` | integer | no | - | Numeric process ID alias for app |
+| `profile` | string | no | `default` | WebKit only: persistent cookie/storage profile name |
+| `reload` | boolean | no | `false` | WebKit only: force reload even when already on the URL |
+| `role` | string | no | - | Accessibility or ARIA role (e.g. 'AXButton', 'button', 'AXTextField') |
+| `scope` | string (`window` \| `app`) | no | `app` | Search scope: 'window' (focused window) or 'app' (all windows). Default 'app' |
+| `settleMs` | number | no | `300` | WebKit only: extra milliseconds to wait after load |
+| `title` | string | no | - | Exact title match |
+| `titleContains` | string | no | - | Case-insensitive substring match on title |
+| `url` | string | no | - | Web page URL (routes to browser/CDP/WebKit) |
+| `value` | string | no | - | Element value match |
+| `width` | number | no | - | WebKit only: viewport width in CSS pixels (1-8000) |
+
+**Returns:** `{text, backend}.`

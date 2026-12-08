@@ -6,6 +6,45 @@ All notable changes to AgentController are documented here. The format follows
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-07
+
+Full Day-1 entropy reduction and schema-first overhaul across macOS, Windows, Linux, iOS, and agent integrations. See [`docs/adr/ADR-001-v4-contract-and-architecture.md`](docs/adr/ADR-001-v4-contract-and-architecture.md) for the complete architecture decision record.
+
+### Breaking Changes
+- **Retired legacy bash MCP bridge:** deleted `Scripts/agentcontroller-mcp-bridge.sh` and removed the inline bash fallback. All MCP clients on macOS now connect through the compiled `~/.agentcontroller/bin/agentcontroller mcp` bridge.
+- **Deduplicated the desktop tool surface (still 52 tools):** dropped duplicate `describe_screen` (use `snapshot`) and `drag_drop` (use `swipe`), and added `list_tabs` and `close_tab` for browser tab inspection and cleanup.
+- **Unified parameter schemas across all three desktop backends (`contracts/desktop-tools.json`):**
+  - `timeout` is now in seconds everywhere (replacing `timeoutMs` on `wait_for_element` and `assert_*`).
+  - `assert_value` uses `expected` and `matchMode` (`equals` | `contains`).
+  - `scroll` uses `deltaX` and `deltaY` (no `scope` parameter).
+  - `read_all_text` returns a string array with an optional `role` filter.
+  - `run_app_code` uses `code` consistently across WebKit, CDP, and Blender.
+  - `screenshot_window` and `screenshot_element` default to `maxWidth: 1280` and `quality: 0.75`.
+  - Windows and Linux implement 47 operations natively and return explicit unsupported errors for five macOS-only operations (`reset_app_state`, `start_recording`, `stop_recording`, `list_tabs`, `close_tab`).
+
+### Added
+- **Canonical contract and deterministic docs:** added `contracts/desktop-tools.json`, `Scripts/generate-tools-doc.py` (generating `docs/TOOLS.md`), and `Scripts/arch-guardrails.sh` to enforce SwiftPM module boundaries, retired-file absence, and focus-guard self-tests in CI.
+- **Browser tab control:** added `list_tabs` and `close_tab` on macOS (Safari, WebKit, and CDP), plus `fullPage` and `outputPath` options on `screenshot_window` and `screenshot_element`.
+- **Ergonomic target resolution:** all app-targeted desktop calls accept integer `pid` as an alias for `app`, and calls passing `elementId` auto-resolve the owning application.
+- **Antigravity integration parity:** added `Integrations/antigravity/` (`install.sh`, `autonomy-rule.md`, `README.md`) sharing the single canonical `Integrations/claude/hooks/focus-guard.py`.
+- **Session telemetry auditor:** added `Scripts/audit-sessions.py` to mine Claude Code and Antigravity transcripts for MCP tool failure rates and friction patterns.
+- **Expanded automated tests:** added App and CLI Swift test coverage, deep JSON-schema parity tests in `Linux/tests/`, a Node unit test suite in `iOS/`, and macOS `ax-scan.m` compilation in CI.
+
+### Changed
+- **Core Swift architecture (`Sources/CoreJSON`):** extracted leaf `CoreJSON` module to sever the `AccessibilityEngine -> MCPServer` inversion and remove the phantom `ScreenCapture -> AccessibilityEngine` dependency; unified `LoopbackClient`, atomic `~/.agentcontroller/mcp-endpoint.json`, `OnceLatch<T>`, and `AgentControllerPaths`.
+- **Unified routing and web driver (`Sources/MCPTools`):** collapsed 4-hop routing into `TargetResolver` + unified `HandleRegistry`, extracted shared `WebPageDriver`, JS DOM library, and `Polling.until`.
+- **Modularized iOS server (`iOS/src/`):** decomposed the monolithic `mcp-server.ts` into domain modules under `iOS/src/tools/` with clean `DeviceClient` typing across the 36 tools.
+- **Hardened `build.sh`:** compiles with `-Xswiftc -warnings-as-errors`, runs preflight guardrails and `--check` mode, performs an atomic `Contents` swap in `/Applications/AgentController.app`, and surfaces `npm` build errors instead of silencing them.
+
+### Fixed
+- **macOS core & runtime:** fixed `AppState.swift` `#ImplicitStrongCapture` build error, hardened `HTTPServer` (strict `Content-Length`, EOF, method/path/JSON error handling), fixed `FocusWatcher` PID leaks, `InputSimulator` cancellation, `WindowCapturer` error parity, `WindowRecorder` shutdown race, `type_text {append: true}`, non-mutating `assert_not_visible` handle preservation, `WebKitPage.waitForLoad` generation token, WebKit selector interactions, `WebCDPBackend` eviction/tab-leak/Edge-vs-Chrome routing, `ScrollTools` float deltas, `WindowTools` single-axis bounds guard, and `FlowTools` time budgets.
+- **iOS backend:** fixed `device-discovery` `localhost:8100` WDA cache poisoning, `wda-client` `describePoint` frame/rect handling, serialized `ax-scan-client` with proper `READY` framing, fixed `ax-scan.m` (`x_start == 0`, dynamic buffer, scan timeout), routed all simulator calls through `resolveActionUdid`, cleared caches on `shutdown_simulator`, and cleaned `get_screenshot` temporary files.
+- **Linux and Windows routing:** fixed `CapabilityRecord.handles` / `CapabilityProbe.Handles` so CDP and Blender backends only intercept operations they actually support instead of hijacking unrelated desktop calls.
+
+### Security
+- **Hardened `focus-guard.py` hook (86 self-tests):** closed focus-stealing bypasses (trailing-comment-only `agentcontroller:allow-focus`, double-quoted `$(...)` and backtick substitutions, `osascript` heredocs / here-strings `<<<` / piped stdin / `<` redirects / `.scpt` files, case-insensitive `Simulator.app` paths / joined `-aSimulator` / `tel:` and `sms:` URI schemes, wrapper commands `env`/`sudo`/`nice`/`timeout`/`xargs`/`bash -c`/`find -exec`) while eliminating false positives inside `display dialog` strings.
+- **Hardened iOS viewer & WebKit/CDP `run_app_code`:** enforced `Origin`/`Host` validation and fixed URIError/socket/interval leaks in `iOS/src/viewer/server.ts`; added per-origin consent, async wrapping, stack reporting, and payload size caps to `run_app_code`.
+
 ## [3.3.1] - 2026-11-16
 
 ### Security
