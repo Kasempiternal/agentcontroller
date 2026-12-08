@@ -12,9 +12,8 @@ function resolveAxScanPath(): string | null {
 }
 
 const DEFAULT_SCREEN_SIZE = { width: 393, height: 852 }
+const SCREEN_SIZE_TTL_MS = 30_000
 
-// Fallback only: measuring the live AX tree is authoritative. This map is for
-// a simulator whose describe-all is unavailable (idb broken/not installed).
 const KNOWN_DEVICE_SIZES: Record<string, { width: number; height: number }> = {
   'iPhone Air': { width: 420, height: 912 },
   'iPhone 17 Pro Max': { width: 440, height: 956 },
@@ -38,12 +37,7 @@ const KNOWN_DEVICE_SIZES: Record<string, { width: number; height: number }> = {
   'iPad Air': { width: 820, height: 1180 },
 }
 
-// The screen size bounds the scan grid: an undersized guess leaves screen
-// edge columns unprobed, so elements there become invisible to scan_ui.
 async function resolveDeviceScreenSize(udid: string): Promise<{ width: number; height: number }> {
-  // 1) Measure: the root Application/Window element of the AX tree spans the
-  // screen, so its frame is the exact size for ANY model, in the simulator's
-  // current orientation — no lookup table can go stale on it.
   try {
     const { getIDBClient } = await import('./idb-client.js')
     const raw = await getIDBClient(udid).describeAll(false)
@@ -65,7 +59,6 @@ async function resolveDeviceScreenSize(udid: string): Promise<{ width: number; h
     log('AXScan', 'warn', `Could not measure screen size via AX tree for ${udid}: ${e}`)
   }
 
-  // 2) Fall back to the model map keyed off the simulator's device name.
   try {
     const { stdout } = await execFileAsync('xcrun', ['simctl', 'list', 'devices', '-j'], { env: childEnv(), timeout: 10_000 })
     const data = JSON.parse(stdout)
@@ -115,25 +108,45 @@ export function regionToCommand(
   }
 }
 
+interface QueuedScan {
+  cmd: ScanCommand
+  resolve: (result: string) => void
+  reject: (err: Error) => void
+  timer: NodeJS.Timeout | null
+  signal?: AbortSignal
+  onAbort?: () => void
+  settled: boolean
+}
+
+export interface AXScanClientOptions {
+  spawnCommand?: { command: string; args: string[] }
+  screenSizeResolver?: (udid: string) => Promise<{ width: number; height: number }>
+  startupTimeoutMs?: number
+  scanTimeoutMs?: number
+}
+
 export class AXScanClient {
   private static instances: Map<string, AXScanClient> = new Map()
 
   private udid: string
+  private options: AXScanClientOptions
   private proc: ChildProcess | null = null
   private ready = false
   private readyPromise: Promise<void> | null = null
+  private startupTimer: NodeJS.Timeout | null = null
   private buffer = ''
-  private pendingResolve: ((result: string) => void) | null = null
-  private pendingReject: ((err: Error) => void) | null = null
-  private pendingTimer: NodeJS.Timeout | null = null
+  private active: QueuedScan | null = null
+  private queue: QueuedScan[] = []
 
   private screenWidth = 0
   private screenHeight = 0
+  private screenSizeFetchedAt = 0
   private axScanAvailable: boolean
 
-  private constructor(udid: string) {
+  private constructor(udid: string, options: AXScanClientOptions = {}) {
     this.udid = udid
-    this.axScanAvailable = resolveAxScanPath() !== null
+    this.options = options
+    this.axScanAvailable = options.spawnCommand !== undefined || resolveAxScanPath() !== null
   }
 
   static getInstance(udid: string): AXScanClient {
@@ -143,135 +156,308 @@ export class AXScanClient {
     return AXScanClient.instances.get(udid)!
   }
 
-  private async ensureStarted(): Promise<void> {
-    if (this.ready) return
-    if (this.readyPromise) return this.readyPromise
+  static createForTest(udid: string, options: AXScanClientOptions): AXScanClient {
+    return new AXScanClient(udid, options)
+  }
 
-    // Resolve screen size
-    if (this.screenWidth === 0) {
-      const screenSize = await resolveDeviceScreenSize(this.udid)
-      this.screenWidth = screenSize.width
-      this.screenHeight = screenSize.height
+  static async shutdownInstance(udid: string): Promise<void> {
+    const existing = AXScanClient.instances.get(udid)
+    if (existing) {
+      await existing.shutdown()
     }
+  }
+
+  invalidateScreenSize(): void {
+    this.screenSizeFetchedAt = 0
+  }
+
+  private async refreshScreenSize(): Promise<{ width: number; height: number }> {
+    const now = Date.now()
+    if (this.screenWidth > 0 && now - this.screenSizeFetchedAt < SCREEN_SIZE_TTL_MS) {
+      return { width: this.screenWidth, height: this.screenHeight }
+    }
+    const resolver = this.options.screenSizeResolver ?? resolveDeviceScreenSize
+    const size = await resolver(this.udid)
+    this.screenWidth = size.width
+    this.screenHeight = size.height
+    this.screenSizeFetchedAt = Date.now()
+    return size
+  }
+
+  private clearStartupTimer(): void {
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer)
+      this.startupTimer = null
+    }
+  }
+
+  private cleanupEntry(entry: QueuedScan): void {
+    if (entry.timer) {
+      clearTimeout(entry.timer)
+      entry.timer = null
+    }
+    if (entry.signal && entry.onAbort) {
+      entry.signal.removeEventListener('abort', entry.onAbort)
+      entry.onAbort = undefined
+    }
+  }
+
+  private failAllPending(error: Error): void {
+    const current = this.active
+    this.active = null
+    const waiting = this.queue
+    this.queue = []
+
+    if (current && !current.settled) {
+      current.settled = true
+      this.cleanupEntry(current)
+      current.reject(error)
+    }
+    for (const item of waiting) {
+      if (!item.settled) {
+        item.settled = true
+        this.cleanupEntry(item)
+        item.reject(error)
+      }
+    }
+  }
+
+  private resetDaemon(reason: Error, killProcess: boolean): void {
+    this.clearStartupTimer()
+    const proc = this.proc
+    this.proc = null
+    this.ready = false
+    this.readyPromise = null
+    this.buffer = ''
+    if (killProcess && proc) {
+      try { proc.stdin?.end() } catch { /* ignore */ }
+      try { proc.kill('SIGKILL') } catch { /* ignore */ }
+    }
+    this.failAllPending(reason)
+  }
+
+  private async ensureStarted(): Promise<void> {
+    await this.refreshScreenSize()
 
     if (!this.axScanAvailable) {
-      // No ax-scan binary — we'll use idb fallback in scan()
       this.ready = true
       return
     }
 
-    const axScanPath = resolveAxScanPath()!
+    if (this.ready && this.proc) return
+    if (this.readyPromise) return this.readyPromise
+
+    const launch = this.options.spawnCommand ?? {
+      command: resolveAxScanPath()!,
+      args: ['--udid', this.udid],
+    }
+    const startupTimeoutMs = this.options.startupTimeoutMs ?? 10_000
 
     this.readyPromise = new Promise<void>((resolve, reject) => {
       log('AXScan', 'log', `Starting ax-scan daemon for ${this.udid} (screen: ${this.screenWidth}x${this.screenHeight})`)
 
-      this.proc = spawn(axScanPath, ['--udid', this.udid], {
+      let startupSettled = false
+      const settleReady = () => {
+        if (startupSettled) return
+        startupSettled = true
+        this.clearStartupTimer()
+        this.ready = true
+        log('AXScan', 'log', `[${this.udid}] Daemon ready`)
+        resolve()
+      }
+      const settleStartupError = (err: Error) => {
+        if (startupSettled) return
+        startupSettled = true
+        this.clearStartupTimer()
+        this.readyPromise = null
+        reject(err)
+      }
+
+      const proc = spawn(launch.command, launch.args, {
         stdio: ['pipe', 'pipe', 'pipe'],
       })
+      this.proc = proc
+      this.buffer = ''
 
-      this.proc.stderr?.on('data', (data: Buffer) => {
+      proc.stdin?.on('error', (err) => {
+        log('AXScan', 'warn', `[${this.udid}] Daemon stdin error: ${err.message}`)
+      })
+
+      proc.stderr?.on('data', (data: Buffer) => {
         const text = data.toString().trim()
         if (text) log('AXScan', 'log', `[${this.udid}] ${text}`)
       })
 
-      this.proc.on('error', (err) => {
+      proc.on('error', (err) => {
         log('AXScan', 'error', `[${this.udid}] Process error: ${err}`)
-        this.ready = false
-        this.proc = null
-        this.readyPromise = null
-        this.axScanAvailable = false
-        if (this.pendingReject) {
-          this.pendingReject(err)
-          this.pendingResolve = null
-          this.pendingReject = null
+        if (this.proc === proc) {
+          this.axScanAvailable = false
+          this.resetDaemon(err, false)
         }
+        settleStartupError(err)
       })
 
-      this.proc.on('exit', (code) => {
-        log('AXScan', 'log', `[${this.udid}] Daemon exited with code ${code}`)
-        this.ready = false
-        this.proc = null
-        this.readyPromise = null
+      proc.on('exit', (code, signal) => {
+        log('AXScan', 'log', `[${this.udid}] Daemon exited with code=${code} signal=${signal}`)
+        const exitError = new Error(`ax-scan daemon exited unexpectedly (code=${code}, signal=${signal})`)
+        if (this.proc === proc) {
+          this.resetDaemon(exitError, false)
+        }
+        settleStartupError(exitError)
       })
 
-      this.proc.stdout?.on('data', (data: Buffer) => {
-        this.buffer += data.toString()
+      proc.stdout?.on('data', (data: Buffer) => {
+        if (this.proc !== proc) return
+        this.buffer += data.toString('utf8')
 
         if (!this.ready) {
-          const readyIdx = this.buffer.indexOf('READY\n')
-          if (readyIdx !== -1) {
-            this.buffer = this.buffer.slice(readyIdx + 6)
-            this.ready = true
-            log('AXScan', 'log', `[${this.udid}] Daemon ready`)
-            resolve()
-            return
+          // Consume complete lines until exact READY line arrives, keeping any
+          // subsequent bytes intact in this.buffer for response framing.
+          let newlineIdx: number
+          while (!this.ready && (newlineIdx = this.buffer.indexOf('\n')) !== -1) {
+            const line = this.buffer.slice(0, newlineIdx).replace(/\r$/, '')
+            this.buffer = this.buffer.slice(newlineIdx + 1)
+            if (line === 'READY') {
+              settleReady()
+              break
+            }
           }
         }
 
-        const sentinelIdx = this.buffer.indexOf('\n---\n')
-        if (sentinelIdx !== -1 && this.pendingResolve) {
-          const response = this.buffer.slice(0, sentinelIdx)
-          this.buffer = this.buffer.slice(sentinelIdx + 5)
-          const res = this.pendingResolve
-          if (this.pendingTimer) clearTimeout(this.pendingTimer)
-          this.pendingTimer = null
-          this.pendingResolve = null
-          this.pendingReject = null
-          res(response)
+        if (this.ready) {
+          this.drainResponses()
         }
       })
 
-      setTimeout(() => {
-        if (!this.ready) {
-          reject(new Error('ax-scan daemon startup timed out'))
-          this.shutdown()
+      this.startupTimer = setTimeout(() => {
+        if (!startupSettled) {
+          const timeoutErr = new Error('ax-scan daemon startup timed out')
+          this.resetDaemon(timeoutErr, true)
+          settleStartupError(timeoutErr)
         }
-      }, 10000)
+      }, startupTimeoutMs)
     })
 
     return this.readyPromise
   }
 
-  private sendCommand(cmd: ScanCommand): Promise<string> {
-    return new Promise((resolve, reject) => {
-      if (!this.proc?.stdin) {
-        reject(new Error('Daemon not running'))
-        return
-      }
-      this.pendingResolve = resolve
-      this.pendingReject = reject
-      this.proc.stdin.write(JSON.stringify(cmd) + '\n')
+  private drainResponses(): void {
+    while (this.active) {
+      const sentinelIdx = this.buffer.indexOf('\n---\n')
+      if (sentinelIdx === -1) return
 
-      // The timer must be cleared when the response arrives — a stale timer
-      // from a completed scan would otherwise reject a later, unrelated one.
-      this.pendingTimer = setTimeout(() => {
-        if (this.pendingReject) {
-          this.pendingReject(new Error('Scan timed out'))
-          this.pendingResolve = null
-          this.pendingReject = null
-          this.pendingTimer = null
+      const rawResponse = this.buffer.slice(0, sentinelIdx)
+      this.buffer = this.buffer.slice(sentinelIdx + 5)
+
+      const entry = this.active
+      this.active = null
+      this.cleanupEntry(entry)
+
+      if (!entry.settled) {
+        entry.settled = true
+        entry.resolve(rawResponse.trim())
+      }
+
+      this.pumpQueue()
+    }
+  }
+
+  private pumpQueue(): void {
+    if (this.active || this.queue.length === 0) return
+    const next = this.queue.shift()!
+    if (next.settled) {
+      this.pumpQueue()
+      return
+    }
+    if (!this.proc?.stdin || !this.ready) {
+      next.settled = true
+      this.cleanupEntry(next)
+      next.reject(new Error('ax-scan daemon not running'))
+      this.pumpQueue()
+      return
+    }
+
+    this.active = next
+    const scanTimeoutMs = this.options.scanTimeoutMs ?? 15_000
+    next.timer = setTimeout(() => {
+      if (!next.settled) {
+        const timeoutErr = new Error('Scan timed out')
+        // Kill the wedged daemon so a late response cannot desync the next scan.
+        this.resetDaemon(timeoutErr, true)
+      }
+    }, scanTimeoutMs)
+
+    try {
+      this.proc.stdin.write(JSON.stringify(next.cmd) + '\n')
+    } catch (err) {
+      const writeErr = err instanceof Error ? err : new Error(String(err))
+      this.resetDaemon(writeErr, true)
+    }
+  }
+
+  private sendCommand(cmd: ScanCommand, signal?: AbortSignal): Promise<string> {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Scan aborted'))
+    }
+
+    return new Promise((resolve, reject) => {
+      const entry: QueuedScan = {
+        cmd,
+        resolve,
+        reject,
+        timer: null,
+        signal,
+        settled: false,
+      }
+
+      if (signal) {
+        const onAbort = () => {
+          if (entry.settled) return
+          const abortErr = signal.reason instanceof Error ? signal.reason : new Error('Scan aborted')
+          if (this.active === entry) {
+            // Active scan is already on the wire; reset daemon to preserve framing.
+            this.resetDaemon(abortErr, true)
+          } else {
+            entry.settled = true
+            this.cleanupEntry(entry)
+            this.queue = this.queue.filter(q => q !== entry)
+            entry.reject(abortErr)
+          }
         }
-      }, 15000)
+        entry.onAbort = onAbort
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+
+      this.queue.push(entry)
+      this.pumpQueue()
     })
   }
 
   async getScreenSize(): Promise<{ width: number; height: number }> {
-    await this.ensureStarted()
-    return { width: this.screenWidth, height: this.screenHeight }
+    return await this.refreshScreenSize()
   }
 
-  async scan(region: ScanRegion, gridStep = 25): Promise<unknown[]> {
+  async scan(region: ScanRegion, gridStep = 25, signal?: AbortSignal): Promise<unknown[]> {
     await this.ensureStarted()
 
-    if (!this.axScanAvailable || !this.proc) {
+    if (!this.axScanAvailable) {
       return this.fallbackScan()
     }
+    if (!this.proc) {
+      throw new Error('ax-scan daemon exited unexpectedly')
+    }
 
-    const cmd = regionToCommand(region, this.screenWidth, this.screenHeight, gridStep)
-    const raw = await this.sendCommand(cmd)
+    const scanTimeoutMs = this.options.scanTimeoutMs ?? 15_000
+    const cmd: ScanCommand = {
+      ...regionToCommand(region, this.screenWidth, this.screenHeight, gridStep),
+      timeout_ms: Math.max(1000, scanTimeoutMs - 2000),
+    }
+    const raw = await this.sendCommand(cmd, signal)
     try {
       const parsed = JSON.parse(raw)
-      if (parsed.error) throw new Error(parsed.error)
+      if (parsed && typeof parsed === 'object' && 'error' in parsed && parsed.error) {
+        throw new Error(String(parsed.error))
+      }
       return Array.isArray(parsed) ? parsed : [parsed]
     } catch (e) {
       throw new Error(`Failed to parse ax-scan response: ${(e as Error).message}`)
@@ -287,14 +473,18 @@ export class AXScanClient {
   }
 
   async shutdown(): Promise<void> {
-    if (this.proc) {
-      this.proc.stdin?.end()
-      this.proc.kill('SIGTERM')
-      this.proc = null
-    }
+    this.clearStartupTimer()
+    const proc = this.proc
+    this.proc = null
     this.ready = false
     this.readyPromise = null
     this.buffer = ''
+    this.screenSizeFetchedAt = 0
+    if (proc) {
+      try { proc.stdin?.end() } catch { /* ignore */ }
+      try { proc.kill('SIGTERM') } catch { /* ignore */ }
+    }
+    this.failAllPending(new Error('ax-scan daemon shut down'))
     AXScanClient.instances.delete(this.udid)
   }
 

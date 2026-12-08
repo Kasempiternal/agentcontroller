@@ -1,10 +1,11 @@
-import { exec } from 'child_process'
+import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { log } from '../logger.js'
 import { childEnv } from '../child-env.js'
 import { WDAClient } from './wda-client.js'
 
-const execAsync = promisify(exec)
+const execFileAsync = promisify(execFile)
+const DISCOVERY_TIMEOUT_MS = 10_000
 
 export interface PhysicalDevice {
   udid: string
@@ -15,12 +16,13 @@ export interface PhysicalDevice {
   developerModeEnabled: boolean
   wdaInstalled: boolean
   wdaRunning: boolean
+  tunnelIP?: string
 }
 
-/// The iPhones and iPads devicectl can reach now: on a cable, or on the network. devicectl also
-/// lists every device ever paired (a colleague's phone, a Watch) with no transport at all; those
-/// used to come back as "usb", so a Mac with two phones plugged in reported eight and every call
-/// was ambiguous. Cabled devices first, so "the first physical iPhone" is one on a cable.
+/**
+ * Extract reachable iOS/iPadOS devices from `xcrun devicectl list devices --json-output`.
+ * Filters out historically paired offline devices and sorts USB-wired devices first.
+ */
 export function reachableDevices(json: unknown): PhysicalDevice[] {
   const list = (json as { result?: { devices?: unknown[] } })?.result?.devices ?? []
   const devices: Map<string, PhysicalDevice> = new Map()
@@ -31,6 +33,9 @@ export function reachableDevices(json: unknown): PhysicalDevice[] {
     if (platform !== 'iOS' && platform !== 'iPadOS') continue
     const transport = d.connectionProperties?.transportType
     if (transport !== 'wired' && transport !== 'localNetwork') continue
+    const tunnelIP = typeof d.connectionProperties?.tunnelIPAddress === 'string'
+      ? d.connectionProperties.tunnelIPAddress
+      : undefined
 
     devices.set(udid, {
       udid,
@@ -41,10 +46,47 @@ export function reachableDevices(json: unknown): PhysicalDevice[] {
       developerModeEnabled: d.deviceProperties?.developerModeStatus === 'enabled',
       wdaInstalled: false,
       wdaRunning: false,
+      ...(tunnelIP ? { tunnelIP } : {}),
     })
   }
   return Array.from(devices.values())
     .sort((a, b) => Number(b.connectionType === 'usb') - Number(a.connectionType === 'usb'))
+}
+
+export interface ProbeReachabilityDeps {
+  getExistingClient?: (udid: string) => { isReachable(): Promise<boolean> } | null
+  probeHost?: (host?: string, port?: number) => Promise<boolean>
+}
+
+/**
+ * Check WDA reachability for each discovered device without populating the
+ * WDAClient singleton cache (preventing localhost:8100 cache poisoning when
+ * a device uses an iOS 17+ CoreDevice IPv6 tunnel).
+ */
+export async function probeDiscoveredDevices(
+  deviceList: PhysicalDevice[],
+  deps: ProbeReachabilityDeps = {},
+): Promise<PhysicalDevice[]> {
+  const getExisting = deps.getExistingClient ?? ((udid: string) => WDAClient.getExistingInstance(udid))
+  const probeHost = deps.probeHost ?? ((host?: string, port: number = 8100) => WDAClient.probeReachable(host, port))
+
+  await Promise.all(
+    deviceList.map(async (device) => {
+      try {
+        const existing = getExisting(device.udid)
+        const running = existing
+          ? await existing.isReachable()
+          : await probeHost(device.tunnelIP, 8100)
+        device.wdaRunning = running
+        device.wdaInstalled = running
+      } catch {
+        device.wdaRunning = false
+        device.wdaInstalled = false
+      }
+    }),
+  )
+
+  return deviceList
 }
 
 export async function listPhysicalDevices(): Promise<PhysicalDevice[]> {
@@ -52,7 +94,11 @@ export async function listPhysicalDevices(): Promise<PhysicalDevice[]> {
   let devicectlAnswered = false
 
   try {
-    const { stdout } = await execAsync('xcrun devicectl list devices --json-output /dev/stdout 2>/dev/null', { env: childEnv() })
+    const { stdout } = await execFileAsync(
+      'xcrun',
+      ['devicectl', 'list', 'devices', '--json-output', '/dev/stdout'],
+      { env: childEnv(), timeout: DISCOVERY_TIMEOUT_MS },
+    )
     const jsonStart = stdout.indexOf('{')
     if (jsonStart < 0) throw new Error('No JSON in devicectl output')
     for (const device of reachableDevices(JSON.parse(stdout.substring(jsonStart)))) {
@@ -65,7 +111,11 @@ export async function listPhysicalDevices(): Promise<PhysicalDevice[]> {
 
   if (!devicectlAnswered) {
     try {
-      const { stdout } = await execAsync('system_profiler SPUSBDataType -json 2>/dev/null', { env: childEnv() })
+      const { stdout } = await execFileAsync(
+        'system_profiler',
+        ['SPUSBDataType', '-json'],
+        { env: childEnv(), timeout: DISCOVERY_TIMEOUT_MS },
+      )
       const json = JSON.parse(stdout)
       const usbItems = json?.SPUSBDataType ?? []
 
@@ -97,21 +147,7 @@ export async function listPhysicalDevices(): Promise<PhysicalDevice[]> {
     }
   }
 
-  const deviceList = Array.from(devices.values())
-  await Promise.all(
-    deviceList.map(async (device) => {
-      try {
-        const client = WDAClient.getInstance(device.udid)
-        const running = await client.isReachable()
-        device.wdaRunning = running
-        device.wdaInstalled = running
-      } catch {
-        // WDA not reachable
-      }
-    })
-  )
-
-  return deviceList
+  return probeDiscoveredDevices(Array.from(devices.values()))
 }
 
 export async function getPhysicalDevice(udid: string): Promise<PhysicalDevice | null> {

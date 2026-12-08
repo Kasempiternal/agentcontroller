@@ -1,12 +1,13 @@
-import type { WDAClient } from './wda-client.js'
-import type { ScanRegion } from '../types.js'
+import type { PhysicalDeviceClient, ScanRegion, UIElement } from '../types.js'
 import { log } from '../logger.js'
 
 export async function wdaScanGrid(
-  client: WDAClient,
+  client: PhysicalDeviceClient,
   region: ScanRegion,
-): Promise<unknown[]> {
-  const xml = await client.getSource()
+  windowSize?: { width: number; height: number },
+  signal?: AbortSignal,
+): Promise<UIElement[]> {
+  const xml = await client.getSource(signal)
   log('WDAScan', 'log', `Got page source: ${xml.length} chars`)
 
   const allElements = client.parseAccessibilityXml(xml)
@@ -14,14 +15,16 @@ export async function wdaScanGrid(
 
   if (region === 'full') return allElements
 
-  let screenWidth = 393
-  let screenHeight = 852
-  try {
-    const size = await client.getWindowSize()
-    screenWidth = size.width
-    screenHeight = size.height
-  } catch {
-    log('WDAScan', 'warn', 'Could not get window size, using defaults')
+  let screenWidth = windowSize?.width ?? 393
+  let screenHeight = windowSize?.height ?? 852
+  if (!windowSize) {
+    try {
+      const size = await client.getWindowSize()
+      screenWidth = size.width
+      screenHeight = size.height
+    } catch {
+      log('WDAScan', 'warn', 'Could not get window size, using defaults')
+    }
   }
 
   const midX = Math.round(screenWidth / 2)
@@ -39,7 +42,7 @@ export async function wdaScanGrid(
 
   const bounds = regionBounds[region]
   const filtered = allElements.filter((el) => {
-    const frame = el.frame as { x: number; y: number; width: number; height: number } | undefined
+    const frame = el.frame
     if (!frame) return false
     const cx = frame.x + frame.width / 2
     const cy = frame.y + frame.height / 2

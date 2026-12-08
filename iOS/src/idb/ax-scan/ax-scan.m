@@ -5,7 +5,7 @@
  * Each command is a single line of JSON, response is JSON followed by \n---\n sentinel.
  *
  * Command format:
- *   {"grid_step":50,"x_start":25,"y_start":25,"x_end":402,"y_end":874}
+ *   {"grid_step":50,"x_start":25,"y_start":25,"x_end":402,"y_end":874,"timeout_ms":12000}
  *
  * Launch:
  *   ax-scan --udid <UDID>
@@ -16,12 +16,37 @@
 #import <Foundation/Foundation.h>
 #import <FBControlCore/FBControlCore.h>
 #import <FBSimulatorControl/FBSimulatorControl.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static CGFloat readNumberOrDefault(NSDictionary *cmd, NSString *key, CGFloat fallback) {
+    id value = cmd[key];
+    if ([value isKindOfClass:[NSNumber class]]) {
+        return [(NSNumber *)value doubleValue];
+    }
+    return fallback;
+}
+
+static NSString *safeStringField(NSDictionary *dict, NSString *key) {
+    id value = dict[key];
+    if ([value isKindOfClass:[NSString class]]) {
+        return (NSString *)value;
+    }
+    if ([value isKindOfClass:[NSNumber class]]) {
+        return [(NSNumber *)value stringValue];
+    }
+    return @"";
+}
 
 static NSArray<NSDictionary *> *scanGrid(FBSimulator *simulator,
-                                          CGFloat gridStep,
-                                          CGFloat xStart, CGFloat yStart,
-                                          CGFloat xEnd, CGFloat yEnd) {
-    // Build grid of points
+                                         CGFloat gridStep,
+                                         CGFloat xStart, CGFloat yStart,
+                                         CGFloat xEnd, CGFloat yEnd,
+                                         double timeoutSeconds) {
+    if (gridStep <= 0.0 || xEnd < xStart || yEnd < yStart) {
+        return @[];
+    }
+
     NSMutableArray<NSValue *> *points = [NSMutableArray array];
     for (CGFloat y = yStart; y <= yEnd; y += gridStep) {
         for (CGFloat x = xStart; x <= xEnd; x += gridStep) {
@@ -29,7 +54,6 @@ static NSArray<NSDictionary *> *scanGrid(FBSimulator *simulator,
         }
     }
 
-    // Fire all futures at once
     NSMutableArray<NSDictionary *> *allResults = [NSMutableArray array];
     NSLock *resultsLock = [[NSLock alloc] init];
     dispatch_group_t group = dispatch_group_create();
@@ -52,26 +76,40 @@ static NSArray<NSDictionary *> *scanGrid(FBSimulator *simulator,
         }];
     }
 
-    // Pump main run loop until all futures complete
+    // Pump main run loop until all futures complete or the scan deadline expires.
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + timeoutSeconds;
     while (dispatch_group_wait(group, DISPATCH_TIME_NOW) != 0) {
+        if (CFAbsoluteTimeGetCurrent() >= deadline) {
+            fprintf(stderr, "ax-scan warning: grid scan reached %.1fs timeout; returning partial results\n", timeoutSeconds);
+            break;
+        }
         [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode
-                              beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.001]];
+                              beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
     }
 
-    // Deduplicate by (AXLabel, type, frame)
+    [resultsLock lock];
+    NSArray<NSDictionary *> *snapshot = [allResults copy];
+    [resultsLock unlock];
+
+    // Deduplicate by (AXLabel, AXValue, title, AXUniqueId, type, frame) so distinct controls
+    // sharing geometry or empty labels are preserved.
     NSMutableDictionary<NSString *, NSDictionary *> *unique = [NSMutableDictionary dictionary];
-    for (NSDictionary *element in allResults) {
-        NSString *label = element[@"AXLabel"] ?: @"";
-        NSString *type = element[@"type"] ?: @"";
-        NSDictionary *frame = element[@"frame"];
+    for (NSDictionary *element in snapshot) {
+        NSString *label = safeStringField(element, @"AXLabel");
+        NSString *value = safeStringField(element, @"AXValue");
+        NSString *title = safeStringField(element, @"title");
+        NSString *uniqueId = safeStringField(element, @"AXUniqueId");
+        NSString *type = safeStringField(element, @"type");
+        NSDictionary *frame = [element[@"frame"] isKindOfClass:[NSDictionary class]] ? element[@"frame"] : nil;
         NSString *key;
         if (frame) {
-            key = [NSString stringWithFormat:@"%@|%@|%.0f,%.0f,%.0f,%.0f",
-                   label, type,
+            key = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%.0f,%.0f,%.0f,%.0f",
+                   label, value, title, uniqueId, type,
                    [frame[@"x"] doubleValue], [frame[@"y"] doubleValue],
                    [frame[@"width"] doubleValue], [frame[@"height"] doubleValue]];
         } else {
-            key = [NSString stringWithFormat:@"%@|%@|noframe", label, type];
+            key = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|noframe",
+                   label, value, title, uniqueId, type];
         }
         if (!unique[key]) {
             unique[key] = element;
@@ -83,7 +121,6 @@ static NSArray<NSDictionary *> *scanGrid(FBSimulator *simulator,
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        // Parse --udid from args
         NSArray<NSString *> *args = [[NSProcessInfo processInfo] arguments];
         NSString *udid = nil;
         for (NSUInteger i = 1; i < args.count; i++) {
@@ -96,7 +133,6 @@ int main(int argc, const char *argv[]) {
             return 1;
         }
 
-        // One-time initialization
         [FBSimulatorControlFrameworkLoader.essentialFrameworks loadPrivateFrameworksOrAbort];
 
         NSError *error = nil;
@@ -114,55 +150,60 @@ int main(int argc, const char *argv[]) {
             return 1;
         }
 
-        // Signal ready
         printf("READY\n");
         fflush(stdout);
 
-        // Read commands from stdin, one JSON per line
-        char buf[4096];
+        char *lineBuf = NULL;
+        size_t lineCap = 0;
+        ssize_t lineLen = 0;
 
-        while (1) {
-            // Read a line from stdin
-            if (!fgets(buf, sizeof(buf), stdin)) {
-                break; // EOF — parent closed pipe
-            }
+        while ((lineLen = getline(&lineBuf, &lineCap, stdin)) != -1) {
+            @autoreleasepool {
+                NSString *line = [[NSString alloc] initWithBytes:lineBuf
+                                                          length:(NSUInteger)lineLen
+                                                        encoding:NSUTF8StringEncoding];
+                line = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (line.length == 0) continue;
 
-            NSString *line = [[NSString alloc] initWithUTF8String:buf];
-            line = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            if (line.length == 0) continue;
+                NSData *cmdData = [line dataUsingEncoding:NSUTF8StringEncoding];
+                NSError *parseErr = nil;
+                id parsed = [NSJSONSerialization JSONObjectWithData:cmdData options:0 error:&parseErr];
+                if (![parsed isKindOfClass:[NSDictionary class]]) {
+                    fprintf(stderr, "Invalid JSON: %s\n", parseErr.localizedDescription.UTF8String ?: "expected object");
+                    printf("{\"error\":\"invalid JSON\"}\n---\n");
+                    fflush(stdout);
+                    continue;
+                }
+                NSDictionary *cmd = (NSDictionary *)parsed;
 
-            // Parse JSON command
-            NSData *cmdData = [line dataUsingEncoding:NSUTF8StringEncoding];
-            NSDictionary *cmd = [NSJSONSerialization JSONObjectWithData:cmdData options:0 error:&error];
-            if (!cmd) {
-                fprintf(stderr, "Invalid JSON: %s\n", error.localizedDescription.UTF8String);
-                printf("{\"error\":\"invalid JSON\"}\n---\n");
+                CGFloat gridStep = readNumberOrDefault(cmd, @"grid_step", 50.0);
+                if (gridStep <= 0.0) gridStep = 50.0;
+                CGFloat xStart = readNumberOrDefault(cmd, @"x_start", 25.0);
+                CGFloat yStart = readNumberOrDefault(cmd, @"y_start", 25.0);
+                CGFloat xEnd = readNumberOrDefault(cmd, @"x_end", 402.0);
+                CGFloat yEnd = readNumberOrDefault(cmd, @"y_end", 874.0);
+                double timeoutMs = readNumberOrDefault(cmd, @"timeout_ms", 12000.0);
+                if (timeoutMs < 500.0) timeoutMs = 500.0;
+                if (timeoutMs > 60000.0) timeoutMs = 60000.0;
+
+                NSArray<NSDictionary *> *elements = scanGrid(
+                    simulator, gridStep, xStart, yStart, xEnd, yEnd, timeoutMs / 1000.0);
+
+                NSError *serErr = nil;
+                NSData *jsonData = [NSJSONSerialization dataWithJSONObject:elements
+                                                                  options:NSJSONWritingSortedKeys
+                                                                    error:&serErr];
+                if (jsonData) {
+                    NSString *json = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+                    printf("%s\n---\n", json.UTF8String);
+                } else {
+                    printf("{\"error\":\"serialization failed\"}\n---\n");
+                }
                 fflush(stdout);
-                continue;
             }
-
-            CGFloat gridStep = [cmd[@"grid_step"] doubleValue] ?: 50.0;
-            CGFloat xStart = [cmd[@"x_start"] doubleValue] ?: 25.0;
-            CGFloat yStart = [cmd[@"y_start"] doubleValue] ?: 25.0;
-            CGFloat xEnd = [cmd[@"x_end"] doubleValue] ?: 402.0;
-            CGFloat yEnd = [cmd[@"y_end"] doubleValue] ?: 874.0;
-
-            // Run scan
-            NSArray<NSDictionary *> *elements = scanGrid(simulator, gridStep, xStart, yStart, xEnd, yEnd);
-
-            // Output JSON
-            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:elements
-                                                              options:NSJSONWritingSortedKeys
-                                                                error:&error];
-            if (jsonData) {
-                NSString *json = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-                printf("%s\n---\n", json.UTF8String);
-            } else {
-                printf("{\"error\":\"serialization failed\"}\n---\n");
-            }
-            fflush(stdout);
         }
 
+        free(lineBuf);
         return 0;
     }
 }

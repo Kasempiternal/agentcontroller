@@ -1,15 +1,5 @@
 import { log } from '../logger.js'
-
-interface WDAElement {
-  type: string
-  label: string | null
-  name: string | null
-  value: string | null
-  rect: { x: number; y: number; width: number; height: number }
-  isEnabled: boolean
-  isVisible: boolean
-  children?: WDAElement[]
-}
+import type { ButtonType, PhysicalDeviceClient, UIElement } from '../types.js'
 
 interface WDASessionResponse {
   value: { sessionId: string }
@@ -31,22 +21,43 @@ interface WDAStatusResponse {
   }
 }
 
-export class WDAClient {
+function formatBaseUrl(host: string | undefined, port: number): string {
+  if (!host) return `http://localhost:${port}`
+  const hostPart = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+  return `http://${hostPart}:${port}`
+}
+
+export function decodeXmlEntities(raw: string): string {
+  return raw.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (_match, entity: string) => {
+    switch (entity) {
+      case 'amp': return '&'
+      case 'lt': return '<'
+      case 'gt': return '>'
+      case 'quot': return '"'
+      case 'apos': return "'"
+      default: {
+        const code = entity.startsWith('#x')
+          ? parseInt(entity.slice(2), 16)
+          : parseInt(entity.slice(1), 10)
+        return Number.isFinite(code) ? String.fromCodePoint(code) : _match
+      }
+    }
+  })
+}
+
+export class WDAClient implements PhysicalDeviceClient {
+  readonly kind = 'device' as const
   private static instances: Map<string, WDAClient> = new Map()
   private baseUrl: string
   private sessionId: string | null = null
   private udid: string
   private port: number
+  private sessionPromise: Promise<void> | null = null
 
   private constructor(udid: string, port: number = 8100, host?: string) {
     this.udid = udid
     this.port = port
-    if (host) {
-      const hostPart = host.includes(':') ? `[${host}]` : host
-      this.baseUrl = `http://${hostPart}:${port}`
-    } else {
-      this.baseUrl = `http://localhost:${port}`
-    }
+    this.baseUrl = formatBaseUrl(host, port)
   }
 
   static getInstance(udid: string, port: number = 8100, host?: string): WDAClient {
@@ -54,8 +65,7 @@ export class WDAClient {
     const existing = WDAClient.instances.get(key)
     if (existing) {
       if (host) {
-        const hostPart = host.includes(':') ? `[${host}]` : host
-        existing.baseUrl = `http://${hostPart}:${port}`
+        existing.baseUrl = formatBaseUrl(host, port)
       }
       return existing
     }
@@ -72,13 +82,48 @@ export class WDAClient {
     WDAClient.instances.delete(`${udid}:${port}`)
   }
 
-  private async request<T>(method: string, path: string, body?: Record<string, unknown>, _retried?: boolean, timeoutMs: number = 30_000): Promise<T> {
+  static async shutdownAll(): Promise<void> {
+    const instances = Array.from(WDAClient.instances.values())
+    await Promise.allSettled(instances.map(instance => instance.shutdown()))
+  }
+
+  /**
+   * Ephemeral reachability probe that never creates or mutates cached WDAClient singletons.
+   */
+  static async probeReachable(host?: string, port: number = 8100, timeoutMs: number = 3_000): Promise<boolean> {
+    try {
+      const response = await fetch(`${formatBaseUrl(host, port)}/status`, {
+        method: 'GET',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      if (!response.ok) return false
+      const status = (await response.json()) as WDAStatusResponse
+      return status.value?.ready === true
+    } catch {
+      return false
+    }
+  }
+
+  getBaseUrl(): string {
+    return this.baseUrl
+  }
+
+  private async request<T>(
+    method: string,
+    path: string,
+    body?: Record<string, unknown>,
+    _retried?: boolean,
+    timeoutMs: number = 30_000,
+    signal?: AbortSignal,
+  ): Promise<T> {
     const url = `${this.baseUrl}${path}`
+    const timeoutSignal = AbortSignal.timeout(timeoutMs)
+    const combinedSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
     const options: RequestInit = {
       method,
       headers: { 'Content-Type': 'application/json' },
-      // fetch has no default deadline; a wedged WDA must not hang a tool call forever.
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: combinedSignal,
     }
     if (body) options.body = JSON.stringify(body)
 
@@ -89,9 +134,9 @@ export class WDAClient {
         log('WDAClient', 'warn', `Session ${this.sessionId} is stale, clearing and retrying`)
         this.sessionId = null
         if (!_retried && path.includes('/session/')) {
-          await this.createSession()
+          await this.createSession(timeoutMs, signal)
           const newPath = path.replace(/\/session\/[^/]+/, `/session/${this.sessionId}`)
-          return this.request<T>(method, newPath, body, true)
+          return this.request<T>(method, newPath, body, true, timeoutMs, signal)
         }
       }
       let shortMessage = text
@@ -111,8 +156,6 @@ export class WDAClient {
 
   async isReachable(): Promise<boolean> {
     try {
-      // Short deadline: this runs once per device during discovery, so an
-      // unreachable WDA must fail fast rather than stall the device list.
       const status = await this.request<WDAStatusResponse>('GET', '/status', undefined, undefined, 3_000)
       return status.value?.ready === true
     } catch {
@@ -120,18 +163,19 @@ export class WDAClient {
     }
   }
 
-  private sessionPromise: Promise<void> | null = null
-
-  async createSession(): Promise<void> {
+  async createSession(timeoutMs: number = 30_000, signal?: AbortSignal): Promise<void> {
     if (this.sessionId) return
-    // Parallel tool calls (get_device_info fans out four requests) must share
-    // one POST /session — racing them leaks sessions on the WDA side.
     if (!this.sessionPromise) {
       this.sessionPromise = (async () => {
         log('WDAClient', 'log', `Creating WDA session for ${this.udid}...`)
-        const response = await this.request<WDASessionResponse>('POST', '/session', {
-          capabilities: { alwaysMatch: {}, firstMatch: [{}] },
-        })
+        const response = await this.request<WDASessionResponse>(
+          'POST',
+          '/session',
+          { capabilities: { alwaysMatch: {}, firstMatch: [{}] } },
+          undefined,
+          timeoutMs,
+          signal,
+        )
         this.sessionId = response.value?.sessionId ?? response.sessionId
         log('WDAClient', 'log', `WDA session created: ${this.sessionId}`)
       })().finally(() => { this.sessionPromise = null })
@@ -142,15 +186,15 @@ export class WDAClient {
   async destroySession(): Promise<void> {
     if (!this.sessionId) return
     try {
-      await this.request<unknown>('DELETE', `/session/${this.sessionId}`)
+      await this.request<unknown>('DELETE', `/session/${this.sessionId}`, undefined, true, 5_000)
     } catch (e) {
       log('WDAClient', 'warn', `Failed to destroy WDA session: ${e}`)
     }
     this.sessionId = null
   }
 
-  private async ensureSession(): Promise<string> {
-    if (!this.sessionId) await this.createSession()
+  private async ensureSession(timeoutMs?: number, signal?: AbortSignal): Promise<string> {
+    if (!this.sessionId) await this.createSession(timeoutMs, signal)
     return this.sessionId!
   }
 
@@ -203,7 +247,7 @@ export class WDAClient {
     await this.request<unknown>('POST', `/session/${sessionId}/wda/keys`, { value: [...text] })
   }
 
-  async pressButton(button: string, duration?: number): Promise<void> {
+  async pressButton(button: ButtonType, duration?: number): Promise<void> {
     const sessionId = await this.ensureSession()
     log('WDAClient', 'log', `Press button: ${button} duration=${duration}`)
 
@@ -226,7 +270,6 @@ export class WDAClient {
       await this.inputText(key)
       return
     }
-    // Silently succeeding here would report a keypress that never happened.
     throw new Error(`HID keycode ${key} is not supported on physical devices via WebDriverAgent; pass a character string instead.`)
   }
 
@@ -239,8 +282,6 @@ export class WDAClient {
   }
 
   async screenshot(): Promise<Buffer> {
-    // WDA serves /screenshot at the root too, so no session round-trip
-    // (or stale-session retry dance) is needed just to grab pixels.
     const response = await this.request<WDAScreenshotResponse>('GET', '/screenshot')
     return Buffer.from(response.value, 'base64')
   }
@@ -251,32 +292,33 @@ export class WDAClient {
     return response.value
   }
 
-  async getSource(): Promise<string> {
-    const sessionId = await this.ensureSession()
-    const response = await this.request<{ value: string }>('GET', `/session/${sessionId}/source`)
+  async getSource(signal?: AbortSignal): Promise<string> {
+    const sessionId = await this.ensureSession(30_000, signal)
+    const response = await this.request<{ value: string }>('GET', `/session/${sessionId}/source`, undefined, undefined, 30_000, signal)
     return response.value
   }
 
-  async describeAll(nested?: boolean): Promise<unknown> {
+  async describeAll(nested?: boolean): Promise<UIElement[]> {
     const xml = await this.getSource()
     return this.parseAccessibilityXml(xml, nested)
   }
 
-  async describePoint(x: number, y: number, nested?: boolean): Promise<unknown> {
+  async describePoint(x: number, y: number, nested?: boolean): Promise<UIElement | null> {
     const xml = await this.getSource()
     return this.findElementAtPoint(this.parseAccessibilityXml(xml, nested ?? true), x, y)
   }
 
-  parseAccessibilityXml(xml: string, nested?: boolean): Record<string, unknown>[] {
-    const elements: Record<string, unknown>[] = []
-    const elementRegex = /<(XCUIElementType\w+)\s+([^>]*?)(\s*\/>|>)/g
+  parseAccessibilityXml(xml: string, nested?: boolean): UIElement[] {
+    const elements: UIElement[] = []
+    // Attribute-aware match so quoted `>` inside labels/values never truncates a tag.
+    const elementRegex = /<(XCUIElementType\w+)\s+((?:[^>"']|"[^"]*"|'[^']*')*?)(\s*\/>|>)/g
     let match: RegExpExecArray | null
 
     while ((match = elementRegex.exec(xml)) !== null) {
       const attrs = this.parseXmlAttributes(match[2])
       const elementType = this.normalizeElementType(match[1])
 
-      const element: Record<string, unknown> = {
+      const element: UIElement = {
         type: elementType,
         AXLabel: attrs.label ?? null,
         AXValue: attrs.value ?? null,
@@ -287,7 +329,7 @@ export class WDAClient {
           width: Number(attrs.width ?? 0),
           height: Number(attrs.height ?? 0),
         },
-        AXUniqueId: attrs.accessible === 'true' ? attrs.name : null,
+        AXUniqueId: attrs.accessible === 'true' ? (attrs.name ?? null) : null,
         enabled: attrs.enabled === 'true',
         visible: attrs.visible === 'true',
       }
@@ -306,10 +348,10 @@ export class WDAClient {
 
   private parseXmlAttributes(attrString: string): Record<string, string> {
     const attrs: Record<string, string> = {}
-    const attrRegex = /(\w+)="([^"]*)"/g
+    const attrRegex = /(\w+)=(?:"([^"]*)"|'([^']*)')/g
     let match: RegExpExecArray | null
     while ((match = attrRegex.exec(attrString)) !== null) {
-      attrs[match[1]] = match[2]
+      attrs[match[1]] = decodeXmlEntities(match[2] ?? match[3] ?? '')
     }
     return attrs
   }
@@ -318,49 +360,23 @@ export class WDAClient {
     return wdaType.replace('XCUIElementType', '')
   }
 
-  private normalizeElement(raw: Record<string, unknown>): Record<string, unknown> {
-    return {
-      type: this.normalizeElementType(raw.type as string ?? ''),
-      AXLabel: raw.label ?? null,
-      AXValue: raw.value ?? null,
-      frame: raw.rect ?? { x: 0, y: 0, width: 0, height: 0 },
-      enabled: raw.isEnabled ?? true,
-      visible: raw.isVisible ?? true,
-    }
-  }
-
-  private findElementAtPoint(tree: unknown, x: number, y: number): unknown {
-    if (!tree || typeof tree !== 'object') return null
-    const elements = Array.isArray(tree) ? tree : (tree as { children?: unknown[] }).children ?? []
-
-    let best: WDAElement | null = null
+  findElementAtPoint(elements: UIElement[], x: number, y: number): UIElement | null {
+    let best: UIElement | null = null
     let bestArea = Infinity
 
-    for (const el of elements as WDAElement[]) {
-      const r = el.rect ?? { x: 0, y: 0, width: 0, height: 0 }
-      if (x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height) {
-        const area = r.width * r.height
+    for (const el of elements) {
+      const frame = el.frame
+      if (!frame || frame.width <= 0 || frame.height <= 0) continue
+      if (x >= frame.x && x <= frame.x + frame.width && y >= frame.y && y <= frame.y + frame.height) {
+        const area = frame.width * frame.height
         if (area < bestArea) {
           bestArea = area
           best = el
         }
       }
-      if (el.children) {
-        const child = this.findElementAtPoint({ children: el.children }, x, y)
-        if (child) {
-          const cr = (child as WDAElement).rect
-          if (cr) {
-            const childArea = cr.width * cr.height
-            if (childArea < bestArea) {
-              bestArea = childArea
-              best = child as WDAElement
-            }
-          }
-        }
-      }
     }
 
-    return best ? this.normalizeElement(best as unknown as Record<string, unknown>) : null
+    return best
   }
 
   async activateApp(bundleId: string): Promise<void> {
@@ -394,6 +410,14 @@ export class WDAClient {
     })
   }
 
+  async getClipboard(): Promise<string> {
+    return this.getPasteboard()
+  }
+
+  async setClipboard(content: string): Promise<void> {
+    return this.setPasteboard(content)
+  }
+
   async getAlert(): Promise<{ text: string | null; buttons: string[] }> {
     const sessionId = await this.ensureSession()
     let text: string | null = null
@@ -423,9 +447,6 @@ export class WDAClient {
 
   async dismissKeyboard(): Promise<void> {
     const sessionId = await this.ensureSession()
-    // With an empty body WDA only knows toolbar Done-style buttons and gives
-    // up on keyboards without one (e.g. a search keyboard). keyNames lists
-    // the return-key labels it may tap to close the keyboard instead.
     await this.request<unknown>('POST', `/session/${sessionId}/wda/keyboard/dismiss`, {
       keyNames: ['done', 'Done', 'return', 'Return', 'search', 'Search', 'go', 'Go', 'send', 'Send', 'next', 'Next', 'continue', 'Continue', 'join', 'Join', 'route', 'Route'],
     })
@@ -460,7 +481,6 @@ export class WDAClient {
   }
 
   async getActiveAppInfo(): Promise<Record<string, unknown>> {
-    // Root-scoped in WDA, so it works without a session.
     const response = await this.request<{ value: Record<string, unknown> }>('GET', '/wda/activeAppInfo')
     return response.value ?? {}
   }

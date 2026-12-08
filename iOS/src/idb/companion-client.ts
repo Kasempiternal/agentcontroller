@@ -369,6 +369,13 @@ export class CompanionClient {
     CompanionClient.instances.delete(this.udid)
   }
 
+  static shutdownInstance(udid: string): void {
+    const existing = CompanionClient.instances.get(udid)
+    if (existing) {
+      existing.shutdown()
+    }
+  }
+
   static shutdownAll(): void {
     for (const instance of Array.from(CompanionClient.instances.values())) {
       instance.shutdown()

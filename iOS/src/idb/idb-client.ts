@@ -2,12 +2,12 @@ import { spawn, type ChildProcess, execFile } from 'child_process'
 import { promisify } from 'util'
 import { join } from 'path'
 import { tmpdir } from 'os'
-import { writeFile, unlink } from 'fs/promises'
+import { readFile, writeFile, unlink } from 'fs/promises'
 import { log } from '../logger.js'
 import { childEnv } from '../child-env.js'
 import { resolveRuntimeFile } from '../paths.js'
 import { CompanionClient, tapEvents, swipeEvents, buttonEvents, keyEvents, textEvents } from './companion-client.js'
-import type { ButtonType } from '../types.js'
+import type { ButtonType, SimulatorAppInfo, SimulatorClient } from '../types.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -31,8 +31,8 @@ export async function resolveBootedUdid(): Promise<string> {
   throw new Error('No booted simulator found')
 }
 
-function parseSimctlAppList(raw: string): { bundleId: string; name: string; type: 'System' | 'User' }[] {
-  const apps: { bundleId: string; name: string; type: 'System' | 'User' }[] = []
+function parseSimctlAppList(raw: string): SimulatorAppInfo[] {
+  const apps: SimulatorAppInfo[] = []
   const entryRegex = /"([^"]+)"\s*=\s*\{([^}]*(?:\{[^}]*\}[^}]*)*)\}/g
   let match
   while ((match = entryRegex.exec(raw)) !== null) {
@@ -47,8 +47,6 @@ function parseSimctlAppList(raw: string): { bundleId: string; name: string; type
   return apps
 }
 
-// One in-flight shell command: resolved with its stdout payload when the
-// SUCCESS= terminator line arrives, rejected on failure/timeout/shell death.
 interface ShellPending {
   resolve: (output: string) => void
   reject: (error: Error) => void
@@ -58,7 +56,8 @@ interface ShellPending {
   command: string
 }
 
-export class IDBClient {
+export class IDBClient implements SimulatorClient {
+  readonly kind = 'simulator' as const
   private static instances: Map<string, IDBClient> = new Map()
   private udid: string
   private shellProcess: ChildProcess | null = null
@@ -66,6 +65,7 @@ export class IDBClient {
   private shellPending: ShellPending[] = []
   private shellBuf = ''
   private isShuttingDown = false
+  private restartingShell = false
   private companionKillAttempts = 0
   private static readonly MAX_COMPANION_KILL_ATTEMPTS = 5
 
@@ -93,10 +93,23 @@ export class IDBClient {
     return IDBClient.instances.get(udid)!
   }
 
+  static async shutdownInstance(udid: string): Promise<void> {
+    CompanionClient.shutdownInstance(udid)
+    const targets: IDBClient[] = []
+    for (const [key, client] of IDBClient.instances) {
+      if (key === udid || client.resolvedUdid === udid || key === 'booted') {
+        targets.push(client)
+      }
+    }
+    await Promise.allSettled(targets.map(client => client.shutdown()))
+  }
+
+  static getAllInstances(): IDBClient[] {
+    return Array.from(IDBClient.instances.values())
+  }
+
   private async startShell(): Promise<void> {
     if (this.shellProcess || this.isShuttingDown) return
-    // Two concurrent callers must share one spawn: startShell awaits the udid
-    // lookup before spawning, so without this both would pass the null check.
     if (this.shellStarting) return this.shellStarting
     this.shellStarting = this.doStartShell().finally(() => { this.shellStarting = null })
     return this.shellStarting
@@ -118,8 +131,6 @@ export class IDBClient {
     const proc = spawn(IDB_PATH, args, { stdio: ['pipe', 'pipe', 'pipe'] })
     this.shellProcess = proc
 
-    // A write racing shell death surfaces as a stream error (EPIPE); without
-    // a listener that's an uncaught exception that kills the whole server.
     proc.stdin?.on('error', (error) => {
       log('IDBClient', 'warn', `[${this.udid}] Shell stdin error: ${error}`)
     })
@@ -130,19 +141,24 @@ export class IDBClient {
       const text = data.toString()
       log('IDBClient', 'log', `[${this.udid}] stderr: ${text.trim()}`)
 
-      if (text.includes('Connection refused')) {
+      if (text.includes('Connection refused') && !this.isShuttingDown && !this.restartingShell) {
         this.companionKillAttempts++
         if (this.companionKillAttempts > IDBClient.MAX_COMPANION_KILL_ATTEMPTS) {
           log('IDBClient', 'error', `[${this.udid}] Companion connection refused after ${IDBClient.MAX_COMPANION_KILL_ATTEMPTS} attempts`)
           return
         }
-        log('IDBClient', 'warn', `[${this.udid}] Companion connection refused (attempt ${this.companionKillAttempts}/${IDBClient.MAX_COMPANION_KILL_ATTEMPTS}) — restarting shell`)
+        this.restartingShell = true
+        log('IDBClient', 'warn', `[${this.udid}] Companion connection refused (attempt ${this.companionKillAttempts}/${IDBClient.MAX_COMPANION_KILL_ATTEMPTS}); restarting shell`)
         proc.kill('SIGTERM')
         if (this.shellProcess === proc) this.shellProcess = null
-        execFileAsync(IDB_PATH, ['kill'])
+        void execFileAsync(IDB_PATH, ['kill'], { env: childEnv(), timeout: 10_000 })
           .catch(e => log('IDBClient', 'log', `[${this.udid}] idb kill error: ${e}`))
           .then(() => new Promise(resolve => setTimeout(resolve, 2000)))
-          .then(() => this.startShell())
+          .then(() => {
+            if (!this.isShuttingDown) return this.startShell()
+          })
+          .catch(e => log('IDBClient', 'warn', `[${this.udid}] Shell restart failed: ${e}`))
+          .finally(() => { this.restartingShell = false })
       }
     })
 
@@ -159,9 +175,6 @@ export class IDBClient {
     })
   }
 
-  // The shell answers every command with its output lines followed by a
-  // SUCCESS=<0|1> terminator line. Commands run strictly in order, so the
-  // oldest pending entry always owns the incoming lines.
   private onShellStdout(proc: ChildProcess, data: Buffer): void {
     if (proc !== this.shellProcess) return
     this.shellBuf += data.toString()
@@ -181,6 +194,7 @@ export class IDBClient {
         if (head.settled) continue
         head.settled = true
         if (line === 'SUCCESS=1') {
+          this.companionKillAttempts = 0
           head.resolve(head.output.join('\n'))
         } else {
           head.reject(new Error(`idb reported failure for "${head.command}"${head.output.length ? `: ${head.output.join(' ').slice(0, 200)}` : ''}`))
@@ -204,10 +218,6 @@ export class IDBClient {
     }
   }
 
-  // A timed-out command means the response framing can no longer be trusted
-  // (its terminator may arrive later and would be credited to the next
-  // command), so the only safe recovery is a fresh shell. The companion
-  // process survives, so the restart costs one Python boot, not a re-attach.
   private restartShellAfterTimeout(): void {
     const proc = this.shellProcess
     this.shellProcess = null
@@ -251,21 +261,14 @@ export class IDBClient {
     })
   }
 
-  // Input and describe operations go to idb_companion over gRPC directly;
-  // the Python shell exists only as the fallback transport when the
-  // companion is missing or broken on a machine.
   private async getCompanion(): Promise<CompanionClient> {
     return CompanionClient.getInstance(await this.getResolvedUdid())
   }
 
-  // Deadline for an HID stream: gesture duration plus generous slack.
   private static hidTimeout(duration?: number): number {
     return Math.max(15_000, Math.round((duration ?? 0) * 1000) + 10_000)
   }
 
-  // Warms the primary transport (companion spawn, gRPC channel, first AX
-  // query). Only if the companion cannot start does it heat the Python shell
-  // fallback instead — the happy path never touches Python.
   async warmup(): Promise<void> {
     try {
       const companion = await this.getCompanion()
@@ -278,8 +281,6 @@ export class IDBClient {
     await this.runInShell('ui describe-point 1 1 --json', 20_000).catch(() => {})
   }
 
-  // Argument array, never a shell string: udid and tool parameters are
-  // caller-controlled and must not be interpreted by a shell.
   private async runDirect(args: string[]): Promise<string> {
     const resolvedUdid = await this.getResolvedUdid()
     const fullArgs = [
@@ -293,10 +294,6 @@ export class IDBClient {
     return stdout.trim()
   }
 
-  // Describe queries prefer the persistent shell: a one-shot `idb` invocation
-  // pays the Python interpreter boot (~150ms) on every call, the warm shell
-  // answers in tens of milliseconds. The one-shot path stays as the fallback
-  // for a shell that won't start.
   private async runDescribe(shellArgs: string, directArgs: string[]): Promise<string> {
     try {
       return await this.runInShell(shellArgs, 20_000)
@@ -326,14 +323,7 @@ export class IDBClient {
     log('IDBClient', 'log', `[${this.udid}] Shutdown complete`)
   }
 
-  // Runs an HID event stream via the companion, falling back to the Python
-  // shell command on any companion failure. Event-construction errors (an
-  // untypeable character) are the same on both transports, so they throw
-  // rather than pointlessly retrying through Python.
   private async runHid(events: () => ReturnType<typeof tapEvents>, shellArgs: string, duration?: number): Promise<void> {
-    // Built outside the transport try: a construction error (untypeable
-    // character) fails identically on both transports, so it must not
-    // trigger the shell fallback.
     const built = events()
     try {
       const companion = await this.getCompanion()
@@ -382,11 +372,30 @@ export class IDBClient {
   }
 
   async pressKeySequence(keySequence: (number | string)[]): Promise<void> {
-    const keys = keySequence.join(' ')
-    await this.runHid(
-      () => keySequence.flatMap(key => typeof key === 'string' ? textEvents(key) : keyEvents(key)),
-      `ui key-sequence ${keys} --json`,
-    )
+    const built = keySequence.flatMap(key => typeof key === 'string' ? textEvents(key) : keyEvents(key))
+    try {
+      const companion = await this.getCompanion()
+      await companion.hid(built, IDBClient.hidTimeout())
+      return
+    } catch (error) {
+      log('IDBClient', 'warn', `[${this.udid}] Companion key-sequence failed (${error instanceof Error ? error.message : error}); using shell fallback`)
+    }
+    // In shell fallback, dispatch strings via `ui text` (properly quoted) and numeric codes via `ui key-sequence`.
+    let numericRun: number[] = []
+    const flushNumbers = async () => {
+      if (numericRun.length === 0) return
+      await this.runInShell(`ui key-sequence ${numericRun.join(' ')} --json`)
+      numericRun = []
+    }
+    for (const item of keySequence) {
+      if (typeof item === 'number') {
+        numericRun.push(item)
+      } else {
+        await flushNumbers()
+        await this.runInShell(`ui text ${JSON.stringify(item)} --json`)
+      }
+    }
+    await flushNumbers()
   }
 
   async describeAll(nested?: boolean): Promise<unknown> {
@@ -439,18 +448,19 @@ export class IDBClient {
 
   async screenshot(): Promise<Buffer> {
     const resolvedUdid = await this.getResolvedUdid()
-    const filePath = join(tmpdir(), `agentcontroller-idb-screenshot-${Date.now()}.png`)
-    await execFileAsync('xcrun', ['simctl', 'io', resolvedUdid, 'screenshot', '--type=png', filePath], {
-      env: childEnv(),
-      timeout: SIMCTL_TIMEOUT_MS,
-    })
-    const { readFile } = await import('fs/promises')
-    const buffer = await readFile(filePath)
-    await unlink(filePath).catch(() => {})
-    return buffer
+    const filePath = join(tmpdir(), `agentcontroller-idb-screenshot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`)
+    try {
+      await execFileAsync('xcrun', ['simctl', 'io', resolvedUdid, 'screenshot', '--type=png', filePath], {
+        env: childEnv(),
+        timeout: SIMCTL_TIMEOUT_MS,
+      })
+      return await readFile(filePath)
+    } finally {
+      await unlink(filePath).catch(() => {})
+    }
   }
 
-  async listApps(): Promise<{ bundleId: string; name: string; type: 'System' | 'User' }[]> {
+  async listApps(): Promise<SimulatorAppInfo[]> {
     const resolvedUdid = await this.getResolvedUdid()
     const { stdout } = await execFileAsync('xcrun', ['simctl', 'listapps', resolvedUdid], { env: childEnv(), timeout: SIMCTL_TIMEOUT_MS })
     return parseSimctlAppList(stdout)
@@ -466,8 +476,6 @@ export class IDBClient {
     try {
       await execFileAsync('xcrun', ['simctl', 'terminate', resolvedUdid, bundleId], { env: childEnv(), timeout: SIMCTL_TIMEOUT_MS })
     } catch (error) {
-      // The caller wants "app not running"; an app that was never running
-      // already satisfies that, so simctl's exit-3 for it is not a failure.
       const message = error instanceof Error ? error.message : String(error)
       if (message.includes('found nothing to terminate')) {
         log('IDBClient', 'log', `[${this.udid}] terminate ${bundleId}: was not running`)
@@ -500,7 +508,6 @@ export class IDBClient {
 
   async setClipboard(content: string): Promise<void> {
     const resolvedUdid = await this.getResolvedUdid()
-    // simctl pbcopy reads the payload from stdin.
     await new Promise<void>((resolve, reject) => {
       const proc = spawn('xcrun', ['simctl', 'pbcopy', resolvedUdid], { env: childEnv(), stdio: ['pipe', 'ignore', 'pipe'] })
       let stderr = ''
@@ -516,8 +523,7 @@ export class IDBClient {
 
   async sendPush(bundleId: string, payload: Record<string, unknown>): Promise<void> {
     const resolvedUdid = await this.getResolvedUdid()
-    // simctl push wants the APNS payload as a file on disk.
-    const payloadPath = join(tmpdir(), `agentcontroller-push-${Date.now()}.json`)
+    const payloadPath = join(tmpdir(), `agentcontroller-push-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`)
     await writeFile(payloadPath, JSON.stringify(payload))
     try {
       await execFileAsync('xcrun', ['simctl', 'push', resolvedUdid, bundleId, payloadPath], { env: childEnv(), timeout: SIMCTL_TIMEOUT_MS })
@@ -576,12 +582,9 @@ export class IDBClient {
   }
 }
 
-// Simulator lifecycle is device-level, not client-level: booting can't go
-// through an IDBClient instance because the target isn't running yet.
-export async function bootSimulator(udid: string): Promise<void> {
-  await execFileAsync('xcrun', ['simctl', 'boot', udid], { env: childEnv(), timeout: SIMCTL_TIMEOUT_MS })
-  // bootstatus -b blocks until the simulator finishes booting.
-  await execFileAsync('xcrun', ['simctl', 'bootstatus', udid, '-b'], { env: childEnv(), timeout: 90_000 })
+export async function bootSimulator(udid: string, signal?: AbortSignal): Promise<void> {
+  await execFileAsync('xcrun', ['simctl', 'boot', udid], { env: childEnv(), timeout: SIMCTL_TIMEOUT_MS, signal })
+  await execFileAsync('xcrun', ['simctl', 'bootstatus', udid, '-b'], { env: childEnv(), timeout: 90_000, signal })
 }
 
 export async function shutdownSimulator(udid: string): Promise<void> {
@@ -593,7 +596,6 @@ export async function listAllSimulators(): Promise<{ udid: string; name: string;
   const data = JSON.parse(stdout) as { devices: Record<string, { udid: string; name: string; state: string }[]> }
   const simulators: { udid: string; name: string; state: string; runtime: string }[] = []
   for (const [runtimeId, devices] of Object.entries(data.devices)) {
-    // "com.apple.CoreSimulator.SimRuntime.iOS-18-2" -> "iOS-18-2"
     const runtime = runtimeId.split('.').pop() ?? runtimeId
     for (const device of devices) {
       simulators.push({ udid: device.udid, name: device.name, state: device.state, runtime })
@@ -608,26 +610,18 @@ export function getIDBClient(udid: string = 'booted'): IDBClient {
 
 let isCleaningUp = false
 
-async function cleanupAllInstances(): Promise<void> {
+export async function shutdownAllIDBClients(): Promise<void> {
   if (isCleaningUp) return
   isCleaningUp = true
-  CompanionClient.shutdownAll()
-  const instances = Array.from((IDBClient as unknown as { instances: Map<string, IDBClient> }).instances.values())
-  if (instances.length > 0) {
-    log('IDBClient', 'log', `Cleaning up ${instances.length} IDB client instance(s)...`)
-    await Promise.all(instances.map(instance => instance.shutdown()))
-    log('IDBClient', 'log', 'All IDB client instances cleaned up')
+  try {
+    CompanionClient.shutdownAll()
+    const instances = IDBClient.getAllInstances()
+    if (instances.length > 0) {
+      log('IDBClient', 'log', `Cleaning up ${instances.length} IDB client instance(s)...`)
+      await Promise.allSettled(instances.map(instance => instance.shutdown()))
+      log('IDBClient', 'log', 'All IDB client instances cleaned up')
+    }
+  } finally {
+    isCleaningUp = false
   }
-}
-
-process.on('SIGINT', () => {
-  cleanupAllInstances().then(() => process.exit(0)).catch(() => process.exit(1))
-})
-
-process.on('SIGTERM', () => {
-  cleanupAllInstances().then(() => process.exit(0)).catch(() => process.exit(1))
-})
-
-export async function shutdownAllIDBClients(): Promise<void> {
-  await cleanupAllInstances()
 }

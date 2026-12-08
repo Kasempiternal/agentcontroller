@@ -111,7 +111,7 @@ export function applyScanUiFilters(
   if (p4.length > 0) {
     return {
       elements: p4,
-      warning: `No visible interactive match. Found ${p4.length} element(s) matching "${query}" — may be off-screen or non-interactive.`,
+      warning: `No visible interactive match. Found ${p4.length} element(s) matching "${query}" (may be off-screen or non-interactive).`,
     }
   }
 
@@ -135,9 +135,14 @@ export function queryVisibleMatches(
   screenWidth: number,
   screenHeight: number,
   query: string,
+  role?: string,
 ): UIElement[] {
   const visible = filterVisibleCoords(dedup(filterUnlabeledOther(rawElements)), screenWidth, screenHeight)
-  const matches = grepElements(visible, query)
+  let matches = grepElements(visible, query)
+  if (role) {
+    const normalizedRole = role.trim().toLowerCase().replace(/^xcuielementtype/, '')
+    matches = matches.filter(el => String(el.type ?? '').toLowerCase() === normalizedRole)
+  }
   return [...matches].sort((a, b) => {
     const aLow = LOW_PRIORITY_MATCH_TYPES.has(String(a.type ?? '')) ? 1 : 0
     const bLow = LOW_PRIORITY_MATCH_TYPES.has(String(b.type ?? '')) ? 1 : 0

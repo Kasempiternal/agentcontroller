@@ -21,17 +21,8 @@ try {
   log('GestureVisualization', 'warn', 'unix-dgram unavailable; gesture overlay events disabled')
 }
 
-// The live gesture overlay is drawn by an external viewer process that is not
-// part of this repository, so the socket name is that viewer's contract rather
-// than ours — renaming either of these stops the overlay receiving events
-// without any error surfacing. Our own env var takes precedence for viewers
-// that follow the AgentController convention.
-const LEGACY_SOCKET_ENV = 'BLITZ_GESTURE_EVENTS_SOCKET'
-const LEGACY_SOCKET_PATH = ['.blitz', 'gesture-events.sock']
-
 const GESTURE_SOCKET_PATH = process.env.AGENTCONTROLLER_GESTURE_EVENTS_SOCKET
-  ?? process.env[LEGACY_SOCKET_ENV]
-  ?? path.join(os.homedir(), ...LEGACY_SOCKET_PATH)
+  ?? path.join(os.homedir(), '.agentcontroller', 'ios', 'gesture-events.sock')
 const GESTURE_SOURCE = {
   client: 'agentcontroller-ios',
   sessionId: `pid-${process.pid}`,

@@ -1,5 +1,6 @@
 import { execFile } from 'child_process'
 import { promisify } from 'util'
+import { childEnv } from './child-env.js'
 import { log } from './logger.js'
 import { listPhysicalDevices, type PhysicalDevice } from './wda/device-discovery.js'
 
@@ -47,7 +48,7 @@ let cachedContext: ExecutionContext | null = null
 
 async function listBootedSimulators(): Promise<SimulatorInfo[]> {
   try {
-    const { stdout } = await execFileAsync('xcrun', ['simctl', 'list', 'devices', 'booted', '-j'], { timeout: 10000 })
+    const { stdout } = await execFileAsync('xcrun', ['simctl', 'list', 'devices', 'booted', '-j'], { env: childEnv(), timeout: 10000 })
     const data = JSON.parse(stdout)
     const simulators: SimulatorInfo[] = []
     for (const runtime of Object.values(data.devices) as { udid: string; name: string; state: string }[][]) {

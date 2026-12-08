@@ -1,9 +1,10 @@
 import express from 'express'
-import { createServer, type Server } from 'node:http'
+import { createServer, type IncomingMessage, type Server } from 'node:http'
+import type { Duplex } from 'node:stream'
 import { WebSocketServer, WebSocket } from 'ws'
 import { log } from '../logger.js'
-import { WDAClient } from '../wda/wda-client.js'
 import { getDeviceClient } from '../device-client.js'
+import type { DeviceClient } from '../types.js'
 
 const VIEWER_HTML = `<!DOCTYPE html>
 <html>
@@ -113,68 +114,144 @@ const VIEWER_HTML = `<!DOCTYPE html>
 </body>
 </html>`
 
+const LOOPBACK_HOST_RE = /^(localhost|127\.0\.0\.1|\[::1\])(?::(\d+))?$/i
+
+export function isLoopbackHost(hostHeader: string | undefined, boundPort?: number): boolean {
+  if (!hostHeader) return false
+  const match = hostHeader.trim().match(LOOPBACK_HOST_RE)
+  if (!match) return false
+  if (boundPort !== undefined) {
+    const declaredPort = match[2] !== undefined ? Number(match[2]) : 80
+    if (declaredPort !== boundPort) return false
+  }
+  return true
+}
+
+export function hasDisallowedOrigin(originHeader: string | string[] | undefined): boolean {
+  if (originHeader === undefined) return false
+  const value = Array.isArray(originHeader) ? originHeader.join(',') : originHeader
+  return value.trim().length > 0
+}
+
+export function isAllowedWebSocketOrigin(
+  originHeader: string | string[] | undefined,
+  validatedLoopbackHost: string,
+): boolean {
+  if (originHeader === undefined) return true
+  const raw = (Array.isArray(originHeader) ? originHeader[0] : originHeader)?.trim() ?? ''
+  if (!raw) return true
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol !== 'http:') return false
+    return parsed.host.toLowerCase() === validatedLoopbackHost.trim().toLowerCase()
+  } catch {
+    return false
+  }
+}
+
+function rejectUpgrade(socket: Duplex, statusCode: number, reason: string): void {
+  socket.write(`HTTP/1.1 ${statusCode} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
+  socket.destroy()
+}
+
 interface DeviceStreamRelay {
   clients: Set<WebSocket>
   intervalId: ReturnType<typeof setInterval>
 }
 
-const activeRelays = new Map<string, DeviceStreamRelay>()
 const MAX_CONSECUTIVE_FAILURES = 10
 
-function startRelay(udid: string, client: WDAClient, ws: WebSocket): void {
-  const existing = activeRelays.get(udid)
-  if (existing) {
-    existing.clients.add(ws)
-    log('ViewerRelay', 'log', `Client joined relay for ${udid} (${existing.clients.size} clients)`)
-    return
-  }
+export interface ViewerServerOptions {
+  getClient?: (udid: string) => Promise<Pick<DeviceClient, 'screenshot'>>
+  pollIntervalMs?: number
+}
 
-  const clients = new Set<WebSocket>([ws])
-  let pending = false
-  let consecutiveFailures = 0
+export interface ViewerServerHandle {
+  server: Server
+  start: (port: number) => Promise<number>
+  close: () => Promise<void>
+  activeRelayCount: () => number
+}
 
-  const intervalId = setInterval(async () => {
-    if (pending || clients.size === 0) return
-    pending = true
-    try {
-      const pngBuffer = await client.screenshot()
-      consecutiveFailures = 0
-      for (const c of clients) {
-        if (c.readyState === WebSocket.OPEN) c.send(pngBuffer)
-      }
-    } catch (e) {
-      consecutiveFailures++
-      if (consecutiveFailures <= 3 || consecutiveFailures === MAX_CONSECUTIVE_FAILURES) {
-        log('ViewerRelay', 'warn', `Screenshot poll failed for ${udid} (${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES}): ${e}`)
-      }
-      if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-        log('ViewerRelay', 'warn', `Stopping relay for ${udid} after ${MAX_CONSECUTIVE_FAILURES} consecutive failures`)
-        for (const c of clients) c.close(1011, 'WDA session lost')
-        clearInterval(intervalId)
-        activeRelays.delete(udid)
-      }
-    } finally {
-      pending = false
+export function createViewerServer(options: ViewerServerOptions = {}): ViewerServerHandle {
+  const resolveClient = options.getClient ?? ((udid: string) => getDeviceClient(udid))
+  const pollIntervalMs = options.pollIntervalMs ?? 50
+  const activeRelays = new Map<string, DeviceStreamRelay>()
+  let boundPort: number | undefined
+
+  function startRelay(udid: string, client: Pick<DeviceClient, 'screenshot'>, ws: WebSocket): void {
+    const existing = activeRelays.get(udid)
+    if (existing) {
+      existing.clients.add(ws)
+      log('ViewerRelay', 'log', `Client joined relay for ${udid} (${existing.clients.size} clients)`)
+      return
     }
-  }, 50)
 
-  activeRelays.set(udid, { clients, intervalId })
-  log('ViewerRelay', 'log', `Started relay for ${udid}`)
-}
+    const clients = new Set<WebSocket>([ws])
+    let pending = false
+    let consecutiveFailures = 0
 
-function removeClientFromRelay(udid: string, ws: WebSocket): void {
-  const relay = activeRelays.get(udid)
-  if (!relay) return
-  relay.clients.delete(ws)
-  if (relay.clients.size === 0) {
-    clearInterval(relay.intervalId)
-    activeRelays.delete(udid)
-    log('ViewerRelay', 'log', `Stopped relay for ${udid} (no clients)`)
+    const intervalId = setInterval(async () => {
+      if (pending || clients.size === 0) return
+      pending = true
+      try {
+        const pngBuffer = await client.screenshot()
+        consecutiveFailures = 0
+        for (const c of clients) {
+          if (c.readyState === WebSocket.OPEN) c.send(pngBuffer)
+        }
+      } catch (e) {
+        consecutiveFailures++
+        if (consecutiveFailures <= 3 || consecutiveFailures === MAX_CONSECUTIVE_FAILURES) {
+          log('ViewerRelay', 'warn', `Screenshot poll failed for ${udid} (${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES}): ${e}`)
+        }
+        if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+          log('ViewerRelay', 'warn', `Stopping relay for ${udid} after ${MAX_CONSECUTIVE_FAILURES} consecutive failures`)
+          for (const c of clients) c.close(1011, 'WDA session lost')
+          clearInterval(intervalId)
+          activeRelays.delete(udid)
+        }
+      } finally {
+        pending = false
+      }
+    }, pollIntervalMs)
+
+    activeRelays.set(udid, { clients, intervalId })
+    log('ViewerRelay', 'log', `Started relay for ${udid}`)
   }
-}
 
-export function createViewerServer(): { server: Server; start: (port: number) => Promise<number> } {
+  function removeClientFromRelay(udid: string, ws: WebSocket): void {
+    const relay = activeRelays.get(udid)
+    if (!relay) return
+    relay.clients.delete(ws)
+    if (relay.clients.size === 0) {
+      clearInterval(relay.intervalId)
+      activeRelays.delete(udid)
+      log('ViewerRelay', 'log', `Stopped relay for ${udid} (no clients)`)
+    }
+  }
+
+  function stopAllRelays(): void {
+    for (const [udid, relay] of activeRelays) {
+      clearInterval(relay.intervalId)
+      for (const c of relay.clients) {
+        try { c.close(1001, 'Server shutting down') } catch { /* ignore */ }
+      }
+      log('ViewerRelay', 'log', `Stopped relay for ${udid} (shutdown)`)
+    }
+    activeRelays.clear()
+  }
+
   const app = express()
+
+  // Reject DNS rebinding and cross-origin browser probes before serving any route.
+  app.use((req, res, next) => {
+    if (!isLoopbackHost(req.headers.host, boundPort) || hasDisallowedOrigin(req.headers.origin)) {
+      res.status(403).type('text/plain').send('Forbidden')
+      return
+    }
+    next()
+  })
 
   app.get('/', (_req, res) => {
     res.type('html').send(VIEWER_HTML)
@@ -187,37 +264,69 @@ export function createViewerServer(): { server: Server; start: (port: number) =>
   const httpServer = createServer(app)
   const wss = new WebSocketServer({ noServer: true })
 
-  httpServer.on('upgrade', (req, socket, head) => {
+  httpServer.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    const hostHeader = req.headers.host
+    if (!isLoopbackHost(hostHeader, boundPort) || !isAllowedWebSocketOrigin(req.headers.origin, hostHeader!)) {
+      rejectUpgrade(socket, 403, 'Forbidden')
+      return
+    }
+
     const rawUrl = req.url ?? ''
     let pathname = ''
     try {
       pathname = new URL(rawUrl, 'http://localhost').pathname
     } catch {
+      rejectUpgrade(socket, 400, 'Bad Request')
       return
     }
 
     const match = pathname.match(/^\/stream\/([^/]+)$/)
-    if (!match) return
+    if (!match) {
+      rejectUpgrade(socket, 404, 'Not Found')
+      return
+    }
+
+    let decodedUdid: string
+    try {
+      decodedUdid = decodeURIComponent(match[1])
+    } catch {
+      rejectUpgrade(socket, 400, 'Bad Request')
+      return
+    }
+    if (!decodedUdid) {
+      rejectUpgrade(socket, 400, 'Bad Request')
+      return
+    }
 
     wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, req, match[1])
+      wss.emit('connection', ws, req, decodedUdid)
     })
   })
 
-  wss.on('connection', (ws: WebSocket, _req: unknown, udid: string) => {
-    const decodedUdid = decodeURIComponent(udid)
+  wss.on('connection', (ws: WebSocket, _req: IncomingMessage, decodedUdid: string) => {
     log('ViewerRelay', 'log', `WS connected for device ${decodedUdid}`)
+
+    let closed = false
+    const onDisconnect = () => {
+      closed = true
+      removeClientFromRelay(decodedUdid, ws)
+    }
+    ws.on('close', onDisconnect)
+    ws.on('error', onDisconnect)
 
     void (async () => {
       try {
-        const client = await getDeviceClient(decodedUdid) as WDAClient
+        const client = await resolveClient(decodedUdid)
+        if (closed || ws.readyState !== WebSocket.OPEN) {
+          removeClientFromRelay(decodedUdid, ws)
+          return
+        }
         startRelay(decodedUdid, client, ws)
-
-        ws.on('close', () => removeClientFromRelay(decodedUdid, ws))
-        ws.on('error', () => removeClientFromRelay(decodedUdid, ws))
       } catch (e) {
         log('ViewerRelay', 'error', `Failed to start relay for ${decodedUdid}: ${e}`)
-        ws.close(1011, 'Failed to connect to device')
+        if (!closed && ws.readyState === WebSocket.OPEN) {
+          ws.close(1011, 'Failed to connect to device')
+        }
       }
     })()
   })
@@ -226,7 +335,7 @@ export function createViewerServer(): { server: Server; start: (port: number) =>
     return new Promise((resolve, reject) => {
       const tryPort = (p: number) => {
         httpServer.once('error', (err: NodeJS.ErrnoException) => {
-          if (err.code === 'EADDRINUSE' && p < port + 50) {
+          if (err.code === 'EADDRINUSE' && p < port + 50 && port !== 0) {
             tryPort(p + 1)
           } else {
             reject(err)
@@ -236,7 +345,7 @@ export function createViewerServer(): { server: Server; start: (port: number) =>
         // so it must never be reachable from the network.
         httpServer.listen(p, '127.0.0.1', () => {
           const addr = httpServer.address()
-          const boundPort = typeof addr === 'object' && addr ? addr.port : p
+          boundPort = typeof addr === 'object' && addr ? addr.port : p
           log('Viewer', 'log', `Viewer server listening on http://localhost:${boundPort}`)
           resolve(boundPort)
         })
@@ -245,5 +354,23 @@ export function createViewerServer(): { server: Server; start: (port: number) =>
     })
   }
 
-  return { server: httpServer, start }
+  const close = async (): Promise<void> => {
+    stopAllRelays()
+    await new Promise<void>((resolve) => {
+      wss.close(() => {
+        if (httpServer.listening) {
+          httpServer.close(() => resolve())
+        } else {
+          resolve()
+        }
+      })
+    })
+  }
+
+  return {
+    server: httpServer,
+    start,
+    close,
+    activeRelayCount: () => activeRelays.size,
+  }
 }
